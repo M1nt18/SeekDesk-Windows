@@ -871,6 +871,11 @@ else {
 }
 // The verified updater already awaited renderer persistence before installation.
 // Its native quit event must not start a second ordinary-exit preparation.
-autoUpdater.on('before-quit-for-update',()=>desktopWindow?.allowQuit());
+autoUpdater.on('before-quit-for-update',()=>{
+  desktopWindow?.allowQuit();
+  if(mainWindow&&!mainWindow.isDestroyed()){destroyOfficial();destroyCalculator();}
+  if(readerWindow&&!readerWindow.isDestroyed())readerWindow.destroy();
+  if(profileWindow&&!profileWindow.isDestroyed())profileWindow.destroy();
+});
 app.on('window-all-closed',() => app.quit());
-app.on('will-quit',()=>{memberProfiles.dispose();profileWindow?.destroy();extensions?.dispose();updater?.dispose();desktopWindow?.dispose();globalShortcut.unregisterAll();});
+app.on('will-quit',()=>{memberProfiles.dispose();if(readerWindow&&!readerWindow.isDestroyed())readerWindow.destroy();if(profileWindow&&!profileWindow.isDestroyed())profileWindow.destroy();extensions?.dispose();updater?.dispose();desktopWindow?.dispose();globalShortcut.unregisterAll();});

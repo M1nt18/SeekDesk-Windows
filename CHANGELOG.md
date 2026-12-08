@@ -8,7 +8,8 @@ Windows 版本独立于原 macOS 应用。原版记录保留于 [CHANGELOG.macOS
 - 私信发送、关注、黑名单、资料保存及通知/私信标记已读直接复用同源 API 上下文，不再加载 `/space/{id}` 整页或抢占读帖窗口，且自动标已读不再阻塞发私信。
 - 隐藏读取资源过滤优化：`profileWindow` 跳过样式表与 CSS 等待；`readerWindow` 保留 NodeSeek 同源/子域样式与脚本，拦截第三方慢资源与统计请求。
 - 私信联系人改用 `rememberConversationContacts` 批量 1 次落盘（无变化 0 次写盘），消除进入私信时的连续写盘风暴。
-- 个人主页合并他人概况/简介的重复 `introduction` 请求；`useForumQuery` 同范围刷新保留旧数据避免白屏闪烁；`DirectMessageBody` 记忆化 Markdown 渲染，打字零重复解析；详见 [版本说明](windows/docs/releases/v0.1.7.md)。
+- 个人主页合并他人概况/简介的重复 `introduction` 请求；`useForumQuery` 同范围刷新保留旧数据避免白屏闪烁；`DirectMessageBody` 记忆化 Markdown 渲染，打字零重复解析。
+- 修复在线增量更新在本地基准包缺失或校验不一致时直接中止、不重启更新的问题：自动回退下载完整安装包并在界面明确提示，同时在更新退出前显式销毁后台隐藏窗口，确保可靠重启安装；详见 [版本说明](windows/docs/releases/v0.1.7.md)。
 
 ## 0.1.6 · 2026-11-23 代码审查与稳定性修复
 

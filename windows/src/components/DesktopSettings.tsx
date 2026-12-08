@@ -96,7 +96,9 @@ function updateDescription(state: UpdateState) {
     case 'checking': return '正在检查是否有可用的新版本…';
     case 'available': return '点击“立即更新”后将在后台下载和校验，随后自动更新并重启。';
     case 'up-to-date': return '你正在使用最新版本。';
-    case 'downloading': return '正在后台下载更新，校验完成后会自动重启更新；现在仍可取消。';
+    case 'downloading': return state.downloadMode === 'full'
+      ? '增量更新不可用，正在自动下载完整安装包，校验完成后会自动重启更新；现在仍可取消。'
+      : '正在后台下载更新，校验完成后会自动重启更新；现在仍可取消。';
     case 'downloaded': return '更新文件已校验，点击“重启更新”即可完成更新。';
     case 'installing': return '正在后台更新，新版将自动打开，请稍候…';
     case 'cancelled': return '更新已取消，可以重新点击“立即更新”。';

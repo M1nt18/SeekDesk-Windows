@@ -111,7 +111,13 @@ export function createIsolatedNativeUpdater(cacheDirectory:string,appAdapter?:Ap
       // Always plan against the published map for the running version.
       await fs.rm(path.join(this.downloadedUpdateHelper!.cacheDir,'current.blockmap'),{force:true});
       if(await super.differentialDownloadInstaller(...args)){
-        throw Object.assign(new Error('增量更新不可用'),{code:'DIFFERENTIAL_UNAVAILABLE'});
+        if(args[1]?.cancellationToken?.cancelled){
+          throw Object.assign(new Error('cancelled'),{code:'CANCELLED'});
+        }
+        await fs.rm(path.join(this.downloadedUpdateHelper!.cacheDirForPendingUpdate,'current.blockmap'),{force:true});
+        await fs.rm(args[2],{force:true});
+        (this as unknown as {emit(event:string):boolean}).emit('differential-fallback');
+        return true;
       }
       return false;
     }
@@ -199,6 +205,10 @@ export class UpdaterService {
         if(this.state.status!=='downloading')return;
         const finite=(value:unknown)=>typeof value==='number'&&Number.isFinite(value)?Math.max(0,value):0;
         this.emit({progress:{percent:Math.min(100,finite(progress.percent)),bytesPerSecond:finite(progress.bytesPerSecond),transferred:finite(progress.transferred),total:finite(progress.total)}});
+      });
+      this.listen('differential-fallback',()=>{
+        if(this.state.status!=='downloading')return;
+        this.emit({downloadMode:'full',message:'增量更新不可用，正在自动下载完整安装包并校验',progress:{percent:0,bytesPerSecond:0,transferred:0,total:0}});
       });
       // Errors are also rejected by check/download promises. Never expose native
       // stack traces, headers or local paths to renderer logs or UI.
@@ -309,7 +319,7 @@ export class UpdaterService {
       assertDownloadAllowed();
       this.token=this.options.cancellationFactory?.()||new (require('builder-util-runtime').CancellationToken)();
       started=true;
-      this.emit({status:'downloading',errorCode:undefined,message:'正在下载变更部分并校验更新',progress:{percent:0,bytesPerSecond:0,transferred:0,total:0}});
+      this.emit({status:'downloading',downloadMode:'differential',errorCode:undefined,message:'正在下载变更部分并校验更新',progress:{percent:0,bytesPerSecond:0,transferred:0,total:0}});
       const files=await this.native!.downloadUpdate(this.token!);
       assertDownloadAllowed();
       if(this.token!.cancelled)throw Object.assign(new Error('cancelled'),{code:'CANCELLED'});
@@ -322,12 +332,12 @@ export class UpdaterService {
       if(this.token!.cancelled)throw Object.assign(new Error('cancelled'),{code:'CANCELLED'});
       const receipt:Receipt={version:info.version,...expected,phase:'downloaded',at:this.now()};await this.saveReceipt(receipt);assertDownloadAllowed();
       this.receipt=receipt;
-      this.emit({status:'downloaded',installable:true,message:'安装包已通过 SHA-512 校验，点击重启更新',progress:undefined});
+      this.emit({status:'downloaded',downloadMode:undefined,installable:true,message:'安装包已通过 SHA-512 校验，点击重启更新',progress:undefined});
     }catch(error){
       const cancelled=this.token?.cancelled||errorCode(error)==='CANCELLED';
       // Wait until the native download settles before removing partial files.
       if(started){this.receipt=undefined;await this.clearPending().catch(()=>{});}
-      this.emit({status:cancelled?'cancelled':'error',errorCode:cancelled?undefined:verificationError(error)?'verification':'download',message:cancelled?'已取消下载，可重新下载':verificationError(error)?'安装包校验失败，已删除，请重新下载':errorCode(error)==='DIFFERENTIAL_UNAVAILABLE'?'无法完成增量下载，可重试或前往发布页下载完整安装包':'下载失败，已清理临时文件，请重试',progress:undefined,installable:true});
+      this.emit({status:cancelled?'cancelled':'error',downloadMode:undefined,errorCode:cancelled?undefined:verificationError(error)?'verification':'download',message:cancelled?'已取消下载，可重新下载':verificationError(error)?'安装包校验失败，已删除，请重新下载':'下载失败，已清理临时文件，请重试',progress:undefined,installable:true});
     }
     return this.getState();
   }

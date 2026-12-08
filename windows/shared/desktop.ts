@@ -8,6 +8,7 @@ export interface UpdateState {
   releaseUrl?:string;
   publishedAt?:string;
   progress?:{percent:number;bytesPerSecond:number;transferred:number;total:number};
+  downloadMode?:'differential'|'full';
   installable:boolean;
   manualOnly?:boolean;
   canDownload?:boolean;

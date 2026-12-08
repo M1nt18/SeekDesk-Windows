@@ -461,3 +461,68 @@ test('disposing during startup verification leaves the pending receipt intact an
 test('a failed recheck never advertises download from a stale available version',async()=>{
   const f=await fixture();try{await f.service.check();assert.equal(f.service.getState().canDownload,true);f.native.failure=new Error('network unavailable');const state=await f.service.check();assert.equal(state.status,'error');assert.equal(state.version,'0.2.0');assert.equal(state.canDownload,false);}finally{await f.close();}
 });
+
+test('real NSIS adapter falls back to full download when differential planning fails, unless cancelled',async()=>{
+  const f=await fixture();
+  try{
+    const adapter={version:'0.1.0',name:'SeekDesk Windows',isPackaged:true,appUpdateConfigPath:path.join(f.directory,'unused.yml'),userDataPath:f.directory,baseCachePath:f.directory,whenReady:async()=>{},relaunch(){throw new Error('No real relaunch allowed');},quit(){throw new Error('No real quit allowed');},onQuit(){throw new Error('No automatic install allowed');}};
+    const native=createIsolatedNativeUpdater(f.cache,adapter) as any;
+    native.logger=null;
+    const helper=native.downloadedUpdateHelper;
+    const cachedMap=path.join(helper.cacheDir,'current.blockmap');
+    const pendingMap=path.join(helper.cacheDirForPendingUpdate,'current.blockmap');
+    const tempFile=path.join(helper.cacheDirForPendingUpdate,'temp-'+fileName);
+    await fs.mkdir(helper.cacheDir,{recursive:true});
+    await fs.mkdir(helper.cacheDirForPendingUpdate,{recursive:true});
+    await fs.writeFile(cachedMap,'stale-cache-map');
+    await fs.writeFile(pendingMap,'stale-pending-map');
+    await fs.writeFile(tempFile,'partial-differential-bytes');
+    let fallbacks=0;
+    native.on('differential-fallback',()=>{fallbacks++;});
+    const failingOptions={
+      updateInfoAndProvider:{
+        info,
+        provider:{getBlockMapFiles:async()=>{throw Object.assign(new Error('checksum mismatch'),{code:'ERR_CHECKSUM_MISMATCH'});}}
+      },
+      cancellationToken:{cancelled:false,cancel(){this.cancelled=true;}}
+    };
+    const fileInfo={url:new URL(UPDATE_REPOSITORY+'/releases/download/v0.2.0/'+fileName),info:info.files[0]};
+    const shouldFallback=await native.differentialDownloadInstaller(fileInfo,failingOptions,tempFile,failingOptions.updateInfoAndProvider.provider,'installer.exe');
+    assert.equal(shouldFallback,true);
+    assert.equal(fallbacks,1);
+    await assert.rejects(fs.stat(cachedMap));
+    await assert.rejects(fs.stat(pendingMap));
+    await assert.rejects(fs.stat(tempFile));
+
+    const cancelledOptions={...failingOptions,cancellationToken:{cancelled:true,cancel(){}}};
+    await assert.rejects(
+      ()=>native.differentialDownloadInstaller(fileInfo,cancelledOptions,tempFile,cancelledOptions.updateInfoAndProvider.provider,'installer.exe'),
+      (error:any)=>error?.code==='CANCELLED'
+    );
+    assert.equal(fallbacks,1);
+  }finally{await f.close();}
+});
+
+test('differential fallback updates downloadMode to full and still completes apply and install',async()=>{
+  const seen:{status:string;downloadMode?:string;percent?:number}[]=[];
+  const f=await fixture({onChange:state=>seen.push({status:state.status,downloadMode:state.downloadMode,percent:state.progress?.percent})});
+  try{
+    await f.service.check();
+    f.native.downloadAction=async()=>{
+      f.native.emit('download-progress',{percent:95,bytesPerSecond:1024,transferred:95,total:100});
+      f.native.emit('differential-fallback');
+      f.native.emit('download-progress',{percent:50,bytesPerSecond:2048,transferred:50,total:100});
+      const file=path.join(f.cache,'pending',fileName);
+      await fs.mkdir(path.dirname(file),{recursive:true});
+      await fs.writeFile(file,payload);
+      return [file];
+    };
+    const result=await f.service.apply();
+    assert.equal(result.status,'installing');
+    assert.equal(result.downloadMode,undefined);
+    assert.deepEqual(f.native.installCalls,[[true,true]]);
+    assert.ok(seen.some(item=>item.status==='downloading'&&item.downloadMode==='differential'));
+    assert.ok(seen.some(item=>item.status==='downloading'&&item.downloadMode==='full'&&item.percent===0));
+    assert.ok(seen.some(item=>item.status==='downloading'&&item.downloadMode==='full'&&item.percent===50));
+  }finally{await f.close();}
+});
