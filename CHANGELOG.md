@@ -2,6 +2,14 @@
 
 Windows 版本独立于原 macOS 应用。原版记录保留于 [CHANGELOG.macOS.md](CHANGELOG.macOS.md)。
 
+## 0.1.7 · 2026-12-08 页面、个人信息与私信加载提速
+
+- `profileWindow` 引入读写锁并发复用：`notifications`、`conversation`、`introduction`、`space`、`directory`、`publication-dates`、`search-users` 与作者资料复用已验证的同源上下文并发执行，不再每次重载首页 HTML/CSS 或被后台作者资料队列堵死；账号身份确认（`checkAccount`/`account`）继续保持独占新鲜重载，完成后即刻降级放行并发查询。
+- 私信发送、关注、黑名单、资料保存及通知/私信标记已读直接复用同源 API 上下文，不再加载 `/space/{id}` 整页或抢占读帖窗口，且自动标已读不再阻塞发私信。
+- 隐藏读取资源过滤优化：`profileWindow` 跳过样式表与 CSS 等待；`readerWindow` 保留 NodeSeek 同源/子域样式与脚本，拦截第三方慢资源与统计请求。
+- 私信联系人改用 `rememberConversationContacts` 批量 1 次落盘（无变化 0 次写盘），消除进入私信时的连续写盘风暴。
+- 个人主页合并他人概况/简介的重复 `introduction` 请求；`useForumQuery` 同范围刷新保留旧数据避免白屏闪烁；`DirectMessageBody` 记忆化 Markdown 渲染，打字零重复解析；详见 [版本说明](windows/docs/releases/v0.1.7.md)。
+
 ## 0.1.6 · 2026-11-23 代码审查与稳定性修复
 
 - 修复增量更新打包校验、清理竞态及“前往发布页”按钮缺失问题，对齐 `app-update.yml` 缓存目录配置，补齐 `.blockmap` 校验与测试。

@@ -133,6 +133,20 @@ test('older conversation contacts survive restart, deduplicate, keep names and r
   await assert.rejects(store.rememberConversationContact(101,{id:-2,name:'invalid peer'}),/联系人/);
   await assert.rejects(store.rememberConversationContact(101,{id:3,name:'bad\u0000name'}),/联系人/);
 }));
+test('batch conversation contacts merge in a single write and skip disk IO when unchanged',async()=>{
+  const directory=await fs.mkdtemp(path.join(os.tmpdir(),'seekdesk-batch-contacts-'));
+  let renames=0;
+  const io={...fs,rename:async(...args:Parameters<typeof fs.rename>)=>{renames++;return fs.rename(...args);}};
+  try{
+    const store=new ParityStore(directory,io);
+    const first=await store.rememberConversationContacts(101,[{id:201,name:'Peer A'},{id:202,name:'Peer B'},{id:101,name:'Self'},{id:201,name:''}]);
+    assert.deepEqual(first,[{id:201,name:'Peer A'},{id:202,name:'Peer B'}]);
+    assert.equal(renames,1);
+    const second=await store.rememberConversationContacts(101,[{id:202,name:'Peer B'},{id:201,name:'Peer A'}]);
+    assert.deepEqual(second,[{id:201,name:'Peer A'},{id:202,name:'Peer B'}]);
+    assert.equal(renames,1);
+  }finally{await fs.rm(directory,{recursive:true,force:true});}
+});
 test('private-message drafts retain an explicit plain-text flag',()=>{
   assert.equal(validateDraft({content:'**literal**',markdown:false})?.markdown,false);
   assert.equal(validateDraft({content:'**bold**',markdown:true})?.markdown,true);

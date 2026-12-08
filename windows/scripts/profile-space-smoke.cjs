@@ -99,7 +99,8 @@ async function back(){const button=page.getByRole('button',{name:'返回论坛',
   await page.getByRole('dialog',{name:'用户资料',exact:true}).waitFor();
   await page.locator('.user-profile-metrics').waitFor();
   assert.ok((await page.locator('.user-profile-joined').innerText()).includes('2023-05-06 07:08:09'));
-  assert.equal(await page.locator('.user-profile-metrics>div').count(),3);
+  assert.equal(await page.locator('.user-profile-metrics>div').count(),4);
+  assert.ok((await page.locator('.user-profile-metrics').innerText()).includes('鸡腿'));
   assert.equal(await page.getByRole('button',{name:'发私信',exact:true}).isDisabled(),true);
   assert.ok((await page.locator('.user-profile-badges').innerText()).includes('Lv 4'));
   await page.screenshot({path:path.join(output,'user-card-dark.png')});report.screenshots.push('user-card-dark.png');
@@ -108,7 +109,7 @@ async function back(){const button=page.getByRole('button',{name:'返回论坛',
   await instance.evaluate(({BrowserWindow})=>{BrowserWindow.getAllWindows().find(w=>w.webContents.getURL().startsWith('file:')).setSize(860,720);global.__parityUi.failProfile=true;});
   await page.getByRole('button',{name:'刷新资料',exact:true}).click();
   await page.locator('.user-profile-error').waitFor();
-  assert.equal(await page.locator('.user-profile-metrics>div').count(),3);
+  assert.equal(await page.locator('.user-profile-metrics>div').count(),4);
   assert.match(await page.locator('.user-profile-error').innerText(),/先前资料/);
   const overflow=await page.evaluate(()=>({width:innerWidth,scroll:document.documentElement.scrollWidth}));assert.ok(overflow.scroll<=overflow.width);
   await page.screenshot({path:path.join(output,'user-card-light-narrow.png')});report.screenshots.push('user-card-light-narrow.png');

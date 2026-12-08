@@ -66,6 +66,7 @@ export interface ParityBootstrap {extensions:ExtensionsState;appearance:ParitySe
 export interface ParityAPI {
  readConversationContacts(owner?:number):Promise<ConversationContact[]>;
  rememberConversationContact(contact:ConversationContact,owner:number):Promise<ConversationContact[]>;
+ rememberConversationContacts?(contacts:ConversationContact[],owner:number):Promise<ConversationContact[]>;
  openCalculator():Promise<void>;
  queryForum(request:ForumQueryRequest):Promise<ForumQueryResult>;
  writeForum(request:ForumWriteRequest,expectedOwner:number):Promise<ForumWriteResult>;

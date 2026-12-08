@@ -40,6 +40,7 @@ const api: SeekDeskAPI = {
   saveDraft: (key,value,owner) => ipcRenderer.invoke('parity:draft-save',key,value,owner),
   readConversationContacts: owner => ipcRenderer.invoke('parity:contacts-read',owner),
   rememberConversationContact: (contact,owner) => ipcRenderer.invoke('parity:contacts-remember',contact,owner),
+  rememberConversationContacts: (contacts,owner) => ipcRenderer.invoke('parity:contacts-remember-batch',contacts,owner),
   uploadImage: input => ipcRenderer.invoke('media:upload',input),
   prepareImages: (content,widths) => ipcRenderer.invoke('media:prepare',content,widths),
   saveImage: url => ipcRenderer.invoke('media:image-save',url),

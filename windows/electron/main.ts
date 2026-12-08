@@ -70,7 +70,54 @@ let clearingSession=false;
 const remoteNavigation=new WeakMap<WebContents,{revision:number;identityEpoch:number}>();
 let verificationUntil = 0;
 let websiteQueue: Promise<unknown> = Promise.resolve();
-let metadataQueue: Promise<unknown> = Promise.resolve();
+let profileOriginWindow: BrowserWindow | null = null;
+let profileOriginGeneration = -1;
+let profileActiveReaders = 0;
+let profileWriterActive = false;
+const profileWaiters: { exclusive: boolean; grant: () => void }[] = [];
+
+function pumpProfileWaiters() {
+  while (profileWaiters.length) {
+    const next = profileWaiters[0];
+    if (next.exclusive) {
+      if (profileWriterActive || profileActiveReaders > 0) return;
+      profileWaiters.shift()!.grant();
+      return;
+    }
+    if (profileWriterActive) return;
+    profileWaiters.shift()!.grant();
+  }
+}
+function acquireProfileLock(exclusive: boolean): Promise<{ release: () => void; downgrade: () => void }> {
+  return new Promise(resolve => {
+    const grant = () => {
+      let mode: 'exclusive' | 'shared' | 'released' = exclusive ? 'exclusive' : 'shared';
+      if (exclusive) profileWriterActive = true;
+      else profileActiveReaders++;
+      resolve({
+        downgrade: () => {
+          if (mode !== 'exclusive') return;
+          mode = 'shared';
+          profileWriterActive = false;
+          profileActiveReaders++;
+          pumpProfileWaiters();
+        },
+        release: () => {
+          if (mode === 'released') return;
+          const prev = mode;
+          mode = 'released';
+          if (prev === 'exclusive') profileWriterActive = false;
+          else profileActiveReaders--;
+          pumpProfileWaiters();
+        },
+      });
+    };
+    const hasPendingExclusive = profileWaiters.some(w => w.exclusive);
+    if (!exclusive && !profileWriterActive && !hasPendingExclusive) grant();
+    else if (exclusive && !profileWriterActive && profileActiveReaders === 0) grant();
+    else profileWaiters.push({ exclusive, grant });
+  });
+}
 let rssCache: {posts: Post[]; time:number} | null = null;
 const publicLibraryPosts=new Map<string,Post>();
 let rssPending: Promise<Post[]> | null = null;
@@ -270,6 +317,13 @@ async function openOfficial(input?: string) {
     if(view===officialView)updateOfficial({loading:false,error:'官方页面加载失败，请检查网络后重试'});
   }
 }
+function isOfficialAssetUrl(value: string): boolean {
+  try {
+    const url = new URL(value);
+    const host = url.hostname.toLowerCase();
+    return url.protocol === 'https:' && (host === 'nodeseek.com' || host.endsWith('.nodeseek.com'));
+  } catch { return false; }
+}
 function getReader(metadata=false):BrowserWindow {
   const current=metadata?profileWindow:readerWindow;
   if(current&&!current.isDestroyed())return current;
@@ -277,7 +331,7 @@ function getReader(metadata=false):BrowserWindow {
   // cannot hold the document queue, and no third hidden renderer is needed.
   const win=new BrowserWindow({show:false,width:1200,height:900,webPreferences:{...remoteOptions(),backgroundThrottling:false}});
   if(metadata)profileWindow=win;else readerWindow=win;
-  const resetWin=()=>{if(readerWindow===win)readerWindow=null;if(profileWindow===win)profileWindow=null;if(!win.isDestroyed())win.destroy();};
+  const resetWin=()=>{if(readerWindow===win)readerWindow=null;if(profileWindow===win){profileWindow=null;if(profileOriginWindow===win)profileOriginWindow=null;}if(!win.isDestroyed())win.destroy();};
   secureRemote(win.webContents,false,true);
   win.webContents.on('render-process-gone',resetWin);
   const setup=(async()=>{
@@ -285,28 +339,37 @@ function getReader(metadata=false):BrowserWindow {
     const debuggerApi=win.webContents.debugger;debuggerApi.attach('1.3');
     debuggerApi.on('detach',resetWin);
     await bounded(debuggerApi.sendCommand('Page.enable'),6000,'读取页调试通道初始化超时');
-    // Only these hidden targets skip media. The official login view shares the
-    // session, so session-wide request interception would break its UI/captcha.
+    // Only these hidden targets skip media/third-party noise. The official login
+    // view shares the session, so session-wide interception would break its UI/captcha.
+    const blockedTypes=metadata?new Set(['Image','Font','Media','Stylesheet','Ping']):new Set(['Image','Font','Media','Ping']);
     debuggerApi.on('message',(_event,method,params)=>{
-      if(method==='Fetch.requestPaused')void debuggerApi.sendCommand('Fetch.failRequest',{requestId:params.requestId,errorReason:'Aborted'}).catch(()=>{});
+      if(method!=='Fetch.requestPaused')return;
+      if(blockedTypes.has(params.resourceType)||!isOfficialAssetUrl(params.request?.url||'')){
+        void debuggerApi.sendCommand('Fetch.failRequest',{requestId:params.requestId,errorReason:'Aborted'}).catch(()=>{});
+      }else{
+        void debuggerApi.sendCommand('Fetch.continueRequest',{requestId:params.requestId}).catch(()=>{});
+      }
     });
-    await bounded(debuggerApi.sendCommand('Fetch.enable',{patterns:['Image','Font','Media'].map(resourceType=>({resourceType,requestStage:'Request'}))}),6000,'读取页资源策略初始化超时');
-    await bounded(debuggerApi.sendCommand('Page.addScriptToEvaluateOnNewDocument',{source:String.raw`(()=>{
-      const settled=new WeakSet();
-      const record=event=>{if(event.target instanceof HTMLLinkElement)settled.add(event.target);};
-      document.addEventListener('load',record,true);document.addEventListener('error',record,true);
-      window.__seekDeskStylesReady=()=>Promise.all([...document.querySelectorAll('link[rel~="stylesheet"]')].map(link=>{
-        if(link.sheet||settled.has(link)||link.disabled||link.media&&!matchMedia(link.media).matches)return;
-        return new Promise(resolve=>{const done=()=>{link.removeEventListener('load',done);link.removeEventListener('error',done);resolve();};link.addEventListener('load',done);link.addEventListener('error',done);});
-      }));
-    })();`}),6000,'读取页样式策略初始化超时');
-    // Keep stylesheet/script caching. Each document navigation below is still
-    // revalidated, so asset reuse never substitutes an old reply document.
-    if(!metadata)await bounded(debuggerApi.sendCommand('Page.addScriptToEvaluateOnNewDocument',{source:captureTerminalsScript}),6000,'终端报告初始化超时');
+    const patterns=(metadata?['Image','Font','Media','Stylesheet','Script','Ping']:['Image','Font','Media','Stylesheet','Script','Ping']).map(resourceType=>({resourceType,requestStage:'Request'}));
+    await bounded(debuggerApi.sendCommand('Fetch.enable',{patterns}),6000,'读取页资源策略初始化超时');
+    if(!metadata){
+      await bounded(debuggerApi.sendCommand('Page.addScriptToEvaluateOnNewDocument',{source:String.raw`(()=>{
+        const settled=new WeakSet();
+        const record=event=>{if(event.target instanceof HTMLLinkElement)settled.add(event.target);};
+        document.addEventListener('load',record,true);document.addEventListener('error',record,true);
+        window.__seekDeskStylesReady=()=>Promise.all([...document.querySelectorAll('link[rel~="stylesheet"]')].map(link=>{
+          if(link.sheet||settled.has(link)||link.disabled||link.media&&!matchMedia(link.media).matches)return;
+          return new Promise(resolve=>{const done=()=>{link.removeEventListener('load',done);link.removeEventListener('error',done);resolve();};link.addEventListener('load',done);link.addEventListener('error',done);});
+        }));
+      })();`}),6000,'读取页样式策略初始化超时');
+      // Keep stylesheet/script caching. Each document navigation below is still
+      // revalidated, so asset reuse never substitutes an old reply document.
+      await bounded(debuggerApi.sendCommand('Page.addScriptToEvaluateOnNewDocument',{source:captureTerminalsScript}),6000,'终端报告初始化超时');
+    }
   })();
   setup.catch(resetWin);
   readerSetup.set(win,setup);
-  win.on('closed',()=>{if(readerWindow===win)readerWindow=null;if(profileWindow===win)profileWindow=null;});
+  win.on('closed',()=>{if(readerWindow===win)readerWindow=null;if(profileWindow===win){profileWindow=null;if(profileOriginWindow===win)profileOriginWindow=null;}});
   return win;
 }
 async function bounded<T>(promise: Promise<T>, ms: number, message='官网读取超时'): Promise<T> {
@@ -314,19 +377,19 @@ async function bounded<T>(promise: Promise<T>, ms: number, message='官网读取
   try { return await Promise.race([promise,new Promise<never>((_,reject) => {timer=setTimeout(() => reject(new Error(message)),ms);})]); }
   finally { clearTimeout(timer); }
 }
-async function loadReaderDocument(win:BrowserWindow,url:string) {
+async function loadReaderDocument(win:BrowserWindow,url:string,waitForStyles=true) {
   const contents=win.webContents,start=Date.now();
   let ready!:()=>void,fail!:(error:Error)=>void;
   const documentReady=new Promise<void>((resolve,reject)=>{ready=resolve;fail=reject;});
   const destroyed=()=>fail(new Error('会话已变更，请重新读取'));
   contents.once('dom-ready',ready);contents.once('destroyed',destroyed);
   // DOM-ready includes deferred scripts, but not unrelated images/iframes.
-  // Explicitly await styles too: DOMContentLoaded alone need not wait for CSS,
-  // and extraction must preserve the site's computed hidden-content rules.
+  // Reader documents await official CSS so computed hidden-content rules apply;
+  // API-only profile documents skip stylesheets completely.
   void win.loadURL(url,{extraHeaders:'Cache-Control: no-cache\r\nPragma: no-cache\r\n'}).catch(fail);
   try{
     await bounded(documentReady,16000);
-    await bounded(evaluateReader(contents,'window.__seekDeskStylesReady()'),Math.max(1,16000-(Date.now()-start)),'官网样式加载超时');
+    if(waitForStyles)await bounded(evaluateReader(contents,'window.__seekDeskStylesReady()'),Math.max(1,16000-(Date.now()-start)),'官网样式加载超时');
   }finally{contents.removeListener('dom-ready',ready);contents.removeListener('destroyed',destroyed);}
 }
 async function evaluateReader<T>(contents:WebContents,script:string):Promise<T> {
@@ -338,7 +401,7 @@ async function evaluateReader<T>(contents:WebContents,script:string):Promise<T> 
 }
 function resetProfileScope() {
   memberProfiles.resetScope(generation);
-  const previous=profileWindow;profileWindow=null;
+  const previous=profileWindow;profileWindow=null;profileOriginWindow=null;profileOriginGeneration=-1;
   previous?.destroy();
 }
 async function fetchUserProfile(memberId:number,signal:AbortSignal):Promise<ProfileFetchResult> {
@@ -352,19 +415,68 @@ async function fetchUserProfile(memberId:number,signal:AbortSignal):Promise<Prof
     return {ok:false,reason:error instanceof Error&&/超时/.test(error.message)?'timeout':'network'};
   }
 }
+function isProfileOriginReady(version:number,href:string):boolean {
+  return Boolean(profileWindow&&!profileWindow.isDestroyed()&&profileOriginWindow===profileWindow&&profileOriginGeneration===version&&profileWindow.webContents.getURL().split('#')[0]===href);
+}
+async function onProfileWebsite<T>(url:string,script:string,options:{timeout?:number;action?:boolean;reuse?:boolean;signal?:AbortSignal;authoritativeIdentity?:boolean}):Promise<T> {
+  const version=generation;
+  const documentUrl=new URL(url);documentUrl.hash='';
+  const needsExclusive=!options.reuse||!isProfileOriginReady(version,documentUrl.href);
+  let lock=await acquireProfileLock(needsExclusive);
+  let exclusive=needsExclusive;
+  try {
+    if(clearingSession||version!==generation||options.signal?.aborted)throw new Error('会话已变更，请重新读取');
+    if(Date.now()<verificationUntil)throw new Error('官网需要验证或当前不可用');
+    if(!exclusive&&!isProfileOriginReady(version,documentUrl.href)){
+      lock.release();
+      lock=await acquireProfileLock(true);
+      exclusive=true;
+      if(clearingSession||version!==generation||options.signal?.aborted)throw new Error('会话已变更，请重新读取');
+      if(Date.now()<verificationUntil)throw new Error('官网需要验证或当前不可用');
+    }
+    const win=getReader(true);
+    try {
+      if(exclusive&&(!options.reuse||!isProfileOriginReady(version,documentUrl.href))){
+        await bounded(readerSetup.get(win)!,19000,'读取页初始化超时');
+        await loadReaderDocument(win,documentUrl.href,false);
+        if(version!==generation)throw new Error('会话已变更，请重新读取');
+        const actual=new URL(win.webContents.getURL());
+        if(!isOfficialUrl(actual.href)||actual.pathname!==new URL(url).pathname)throw new Error('页面跳转，请在官方窗口登录后重试');
+        const observed=await inspectAccount(win.webContents,options.authoritativeIdentity,true);
+        if(observed.status==='verification')throw new Error('官网需要人工验证');
+        if(version!==generation)throw new Error('会话已变更，请重新读取');
+        profileOriginWindow=win;profileOriginGeneration=version;
+      }
+      if(exclusive){lock.downgrade();exclusive=false;}
+      if(version!==generation||options.signal?.aborted)throw new Error('会话已变更，请重新读取');
+      const result=await bounded(evaluateReader<T>(win.webContents,script),options.timeout??6000,options.action?'操作结果尚未确认，请先刷新核实，勿重复提交':'官网读取超时');
+      if(version!==generation)throw new Error('会话已变更，请重新读取');
+      if(!result)throw new Error('当前官网内容不可读取，请在官方窗口查看');
+      return result;
+    }catch(error){
+      const message=error instanceof Error?error.message:'';
+      if(!win.isDestroyed()){
+        if(/验证|跳转|初始化超时/.test(message)){if(profileWindow===win){profileWindow=null;if(profileOriginWindow===win)profileOriginWindow=null;}win.destroy();}
+        else if(exclusive)win.webContents.stop();
+      }
+      if(version===generation&&!options.action&&/验证|跳转/.test(message))verificationUntil=Date.now()+60000;
+      throw error;
+    }
+  }finally{lock.release();}
+}
 function onWebsite<T>(url: string, script: string, options: {timeout?:number;action?:boolean;reuse?:boolean;metadata?:boolean;signal?:AbortSignal;authoritativeIdentity?:boolean}={}): Promise<T> {
+  if(options.metadata)return onProfileWebsite<T>(url,script,options);
   const version = generation;
-  const queue=options.metadata?metadataQueue:websiteQueue;
-  const task = queue.catch(() => {}).then(async () => {
+  const task = websiteQueue.catch(() => {}).then(async () => {
     if (clearingSession||version !== generation||options.signal?.aborted) throw new Error('会话已变更，请重新读取');
     if (Date.now() < verificationUntil) throw new Error('官网需要验证或当前不可用');
-    const win = getReader(options.metadata);
+    const win = getReader(false);
     try {
       await bounded(readerSetup.get(win)!,19000,'读取页初始化超时');
       // A floor fragment only identifies a location in React. Navigating Chromium
       // with it can reuse the previous document instead of fetching new replies.
       const documentUrl=new URL(url);documentUrl.hash='';
-      if(!options.reuse||win.webContents.getURL().split('#')[0]!==documentUrl.href)await loadReaderDocument(win,documentUrl.href);
+      if(!options.reuse||win.webContents.getURL().split('#')[0]!==documentUrl.href)await loadReaderDocument(win,documentUrl.href,true);
       if (version !== generation) throw new Error('会话已变更，请重新读取');
       const actual = new URL(win.webContents.getURL());
       if (!isOfficialUrl(actual.href) || actual.pathname !== new URL(url).pathname) throw new Error('页面跳转，请在官方窗口登录后重试');
@@ -378,7 +490,7 @@ function onWebsite<T>(url: string, script: string, options: {timeout?:number;act
     } catch (error) {
       const message=error instanceof Error?error.message:'';
       if (!win.isDestroyed()) {
-        if(/验证|跳转|初始化超时/.test(message)){if(readerWindow===win)readerWindow=null;if(profileWindow===win)profileWindow=null;win.destroy();}
+        if(/验证|跳转|初始化超时/.test(message)){if(readerWindow===win)readerWindow=null;win.destroy();}
         else win.webContents.stop();
       }
       // A slow resource or API is not a site challenge. Ordinary transient
@@ -387,15 +499,16 @@ function onWebsite<T>(url: string, script: string, options: {timeout?:number;act
       throw error;
     }
   });
-  if(options.metadata)metadataQueue=task;else websiteQueue = task;
+  websiteQueue = task;
   return task;
 }
 async function queryForum(input:ForumQueryRequest):Promise<ForumQueryResult>{
   const request=validateQueryRequest(input),owner=account.status==='signed-in'?account.id:undefined,version=generation;
   const metadata=!['search','edit-source','composer-options'].includes(request.kind);
-  // API queries get a fresh official identity before account-bound data. Only
-  // progressive author metadata reuses this context within the same generation.
-  const result=await onWebsite<ForumQueryResult>(requestPage(request),createQueryScript(request,owner),{timeout:35000,metadata});
+  // Account checks always reload a fresh official document for authoritative identity.
+  // All other same-origin API queries reuse the verified profile context concurrently.
+  const reuse=metadata&&request.kind!=='account';
+  const result=await onWebsite<ForumQueryResult>(requestPage(request),createQueryScript(request,owner),{timeout:35000,metadata,reuse});
   if(version!==generation)throw new Error('会话已变更，请重新读取');
   if(result.posts)result.posts=result.posts.map(post=>({...post,url:normalizePostUrl(post.url),summary:sanitizeContent(post.summary||'')}));
   if(result.activity)result.activity=result.activity.map(item=>({...item,html:item.html?sanitizeContent(item.html):undefined}));
@@ -406,9 +519,11 @@ async function writeForum(input:ForumWriteRequest,fromAttendance=false):Promise<
   const request=validateWriteRequest(input);
   if(request.kind==='attendance'&&!fromAttendance){const attendance=await extensions.attend(request.mode);return {message:attendance.message||'签到状态已更新',attendance};}
   const owner=account.status==='signed-in'?account.id:undefined;if(!owner)throw new Error('请先在客户端的官方页面登录');
-  if(actionPending)throw new Error('上一项操作仍在处理中，请稍候');
-  const version=generation;actionPending=true;
-  try{const result=await onWebsite<ForumWriteResult>(requestPage(request),createWriteScript(request,owner),{timeout:40000,action:true});if(version!==generation||account.status!=='signed-in'||account.id!==owner)throw new Error('账号已变化，操作结果需在官方页面核对');return result;}finally{actionPending=false;}
+  const markRead=request.kind==='mark-read'||request.kind==='mark-category-read';
+  const apiOnly=markRead||request.kind==='profile'||request.kind==='attendance';
+  if(!markRead&&actionPending)throw new Error('上一项操作仍在处理中，请稍候');
+  const version=generation;if(!markRead)actionPending=true;
+  try{const result=await onWebsite<ForumWriteResult>(requestPage(request),createWriteScript(request,owner),{timeout:40000,action:true,metadata:apiOnly,reuse:apiOnly});if(version!==generation||account.status!=='signed-in'||account.id!==owner)throw new Error('账号已变化，操作结果需在官方页面核对');return result;}finally{if(!markRead)actionPending=false;}
 }
 function toggleBoss(){const state=extensions.getState();if(!state.enabled.includes('office')||!state.installed.includes('office'))throw new Error('请先安装并启用办公伪装');bossVisible=!bossVisible;mainWindow?.setTitle(bossVisible?state.officeTitle:'SeekDesk');if(bossVisible)closeOfficial();mainWindow?.webContents.send('extensions:boss',bossVisible);}
 function configureBoss(enabled:boolean,state:ExtensionsState){if(bossShortcut)globalShortcut.unregister(bossShortcut);bossShortcut=undefined;if(enabled){const key='Control+Shift+'+state.officeKey;if(globalShortcut.register(key,()=>toggleBoss()))bossShortcut=key;}else if(bossVisible){bossVisible=false;mainWindow?.setTitle('SeekDesk');mainWindow?.webContents.send('extensions:boss',false);}}
@@ -496,10 +611,11 @@ async function forumAction(input: ForumActionRequest): Promise<ForumActionResult
   if(!userId)throw new Error('请先在客户端内的官方页面登录，再进行操作');
   if(actionPending)throw new Error('上一项操作仍在处理中，请稍候');
   const version=generation,submittedAt=Date.now(),localDraft=request.kind==='reply'?validateDraft(input.kind==='reply'&&input.localDraft?input.localDraft:{content:request.content,imageWidths:{}}):null;
-  const url=request.kind==='reply' || request.kind==='react'?normalizePostUrl(request.url):request.kind==='block'?FORUM_ORIGIN+'/':`${FORUM_ORIGIN}/space/${request.memberId}`;
+  const apiOnly=request.kind==='message'||request.kind==='follow'||request.kind==='block';
+  const url=apiOnly?FORUM_ORIGIN+'/':normalizePostUrl(request.url);
   actionPending=true;
   try {
-    const result=await onWebsite<ForumActionResult>(url,createActionScript(request,userId),{timeout:35000,action:true});
+    const result=await onWebsite<ForumActionResult>(url,createActionScript(request,userId),{timeout:35000,action:true,metadata:apiOnly,reuse:apiOnly});
     if(version!==generation || account.status!=='signed-in' || account.id!==userId)throw new Error('账号已变化，操作状态需在官方页面核对');
     if(request.kind==='reply'&&localDraft){const id=new URL(request.url).pathname.match(/^\/post-(\d+)-/)![1];try{await features.markReplySubmitted(userId,'reply:'+id,localDraft,submittedAt);}catch{result.localWarning='回复已发布，但本机回执未能保存；请重试本机草稿清理，勿重复发送';}}
     if(request.kind==='follow')memberProfiles.updateFollowing(request.memberId,request.follow);
@@ -607,6 +723,7 @@ function registerIPC() {
   handle('parity:draft-save',(key:string,value:unknown,owner?:number)=>{if(!canAccessLocalDraft(account,confirmedIdentity,owner))throw new Error('草稿所属账号已变化，未保存到其他账号');return features.saveDraft(owner,key,value);});
   handle('parity:contacts-read',(owner?:number)=>{assertOwner(owner);return features.readConversationContacts(account.id);});
   handle('parity:contacts-remember',(contact,owner?:number)=>{assertOwner(owner);return features.rememberConversationContact(account.id,contact);});
+  handle('parity:contacts-remember-batch',(contacts,owner?:number)=>{assertOwner(owner);return features.rememberConversationContacts(account.id,contacts);});
   handle('media:upload',(input)=>media.upload(input));
   handle('media:prepare',(content,widths)=>media.prepare(content,widths));
   handle('media:image-save',(url)=>media.saveImage(url));

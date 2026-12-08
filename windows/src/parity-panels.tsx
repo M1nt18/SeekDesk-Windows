@@ -31,11 +31,21 @@ function memberFromInput(value:string):number|null {
   try{const url=new URL(input),id=url.pathname.match(/^\/space\/([1-9]\d{0,14})\/?$/)?.[1];if(url.protocol==='https:'&&['www.nodeseek.com','nodeseek.com'].includes(url.hostname)&&!url.username&&!url.password&&!url.port&&id&&Number.isSafeInteger(Number(id)))return Number(id);}catch{}
   return null;
 }
-export function useForumQuery(request:Parameters<Window['seekdesk']['queryForum']>[0],revision=0,enabled=true) {
-  const [data,setData]=useState<ForumQueryResult|null>(null),[loading,setLoading]=useState(true),[error,setError]=useState(''),[retry,setRetry]=useState(0);const key=JSON.stringify(request),scope=key+':'+revision+':'+retry+':'+enabled,loadedScope=useRef('');
-  useEffect(()=>{let live=true;loadedScope.current=scope;setData(null);setLoading(enabled);setError('');if(!enabled)return;void window.seekdesk.queryForum(request).then(value=>{if(live)setData(value);}).catch(reason=>{if(live)setError(errorMessage(reason));}).finally(()=>{if(live)setLoading(false);});return()=>{live=false;};},[key,revision,retry,enabled]);
-  const current=loadedScope.current===scope&&enabled;
-  return {data:current?data:null,loading:enabled&&(!current||loading),error:current?error:'',reload:()=>setRetry(value=>value+1)};
+export function useForumQuery(request:Parameters<Window['seekdesk']['queryForum']>[0],revision=0,enabled=true,keepPreviousKey?:string) {
+  const [data,setData]=useState<ForumQueryResult|null>(null),[loading,setLoading]=useState(true),[error,setError]=useState(''),[retry,setRetry]=useState(0);const key=JSON.stringify(request),scope=key+':'+revision+':'+retry+':'+enabled,loadedScope=useRef(''),loadedKeep=useRef('');
+  useEffect(()=>{
+    let live=true;
+    const preserve=Boolean(enabled&&keepPreviousKey&&loadedKeep.current===key+':'+keepPreviousKey);
+    loadedScope.current=scope;loadedKeep.current=enabled&&keepPreviousKey?key+':'+keepPreviousKey:'';
+    if(!preserve)setData(null);
+    setLoading(enabled);setError('');
+    if(!enabled)return;
+    void window.seekdesk.queryForum(request).then(value=>{if(live)setData(value);}).catch(reason=>{if(live)setError(errorMessage(reason));}).finally(()=>{if(live)setLoading(false);});
+    return()=>{live=false;};
+  },[key,revision,retry,enabled,keepPreviousKey]);
+  const sameKeep=Boolean(enabled&&keepPreviousKey&&loadedKeep.current===key+':'+keepPreviousKey);
+  const current=(loadedScope.current===scope||sameKeep)&&enabled;
+  return {data:current?data:null,loading:enabled&&(!current||loading&&!(sameKeep&&data)),error:current?error:'',reload:()=>setRetry(value=>value+1)};
 }
 function LoginPrompt({onLogin}:{onLogin:()=>void}) {return <div className="panel-state"><UserRound size={32}/><h2>登录 NodeSeek</h2><p>使用官方登录窗口连接账号后，即可使用个人空间、通知、私信和发帖。</p><button className="primary-button" onClick={onLogin}>官方网页登录</button></div>;}
 function PageHeading({title,onBack,backDisabled=false,children}:{title:string;onBack?:()=>void;backDisabled?:boolean;children?:React.ReactNode}) {return <header className="page-heading">{onBack&&<IconButton label="返回论坛" disabled={backDisabled} onClick={onBack}><ArrowLeft size={20}/></IconButton>}<h1>{title}</h1><div className="page-heading-actions">{children}</div></header>;}
@@ -49,8 +59,11 @@ export function AccountPanel({account,memberId,onBack,onOpenPost,onMember,onMess
   latestIntroduction.current=draft;
   const uploading=useComposerUploads();
   useEffect(()=>{profileMounted.current=true;return()=>{profileMounted.current=false;};},[]);
-  const profile=useForumQuery(memberId?{kind:'introduction',memberId}:{kind:'account'},revision);
-  const activity=useForumQuery(section==='introduction'||section==='overview'?{kind:'introduction',memberId:id}:section==='followers'||section==='following'?{kind:'directory',memberId:id,section,page}:{kind:'space',memberId:id,section,page},revision);
+  const accountKeep=String(account.id||0)+':'+id;
+  const profile=useForumQuery(memberId?{kind:'introduction',memberId}:{kind:'account'},revision,Boolean(id),accountKeep);
+  const sharesProfile=Boolean(memberId&&(section==='introduction'||section==='overview'));
+  const activityQuery=useForumQuery(section==='introduction'||section==='overview'?{kind:'introduction',memberId:id}:section==='followers'||section==='following'?{kind:'directory',memberId:id,section,page}:{kind:'space',memberId:id,section,page},revision,Boolean(id)&&!sharesProfile,accountKeep);
+  const activity=sharesProfile?profile:activityQuery;
   useEffect(()=>{setSection('overview');setPage(1);setEditing(false);setFollowBusy(false);setSaving(false);},[id,account.id]);
   useEffect(()=>{dateCache.current.clear();setPublicationDates({});},[account.id,revision]);
   useEffect(()=>{if(activity.data?.introduction&&(!editing||introductionScope.current!==scope.current)){originalIntroduction.current=activity.data.introduction;introductionScope.current=scope.current;setDraft(activity.data.introduction);}},[activity.data?.introduction,editing]);
@@ -79,7 +92,7 @@ export function AccountPanel({account,memberId,onBack,onOpenPost,onMember,onMess
     return()=>{live=false;};
   },[activity.data,activity.loading,section,id,account.id,revision,dateRetry]);
   if(!id)return <LoginPrompt onLogin={onLogin}/>;
-  const member=profile.data?.profile?.id===id?profile.data.profile:undefined;
+  const member=profile.data?.profile?.id===id?profile.data.profile:activity.data?.profile?.id===id?activity.data.profile:undefined;
   const activityCaption=(date:string,floor?:number)=>[dateLabel(date,true),section==='comments'&&floor!==undefined&&floor>0?'#'+floor:''].filter(Boolean).join(' · ');
   const dirty=JSON.stringify(draft)!==JSON.stringify(originalIntroduction.current);
   const save=async()=>{if(saving||getComposerUploadCount()>0||!dirty)return;const currentScope=scope.current,submitted={...draft};setSaving(true);try{const result=await window.seekdesk.writeForum({kind:'profile',original:originalIntroduction.current,draft:submitted},account.id!);if(currentScope!==scope.current)return;onIntroductionSaved?.(submitted.signature);if(!profileMounted.current)return;originalIntroduction.current=submitted;onNotify(result.message,'success');if(JSON.stringify(latestIntroduction.current)===JSON.stringify(submitted)){setEditing(false);setSection('overview');setPage(1);}activity.reload();profile.reload();}catch(error){if(profileMounted.current&&currentScope===scope.current)onNotify(errorMessage(error),'error');}finally{if(profileMounted.current&&currentScope===scope.current)setSaving(false);}};
@@ -133,8 +146,8 @@ export function NotificationsPanel({account,onBack,onOpenPost,onMember,onLogin,o
   useLayoutEffect(()=>{if(account.id&&peer)messageComposerSessions.set(messageSessionKey,messageLease);messageRequest.current++;sending.current=false;setBusy(false);},[messageSessionKey,messageLease]);
   const applyMessageDraft=(value:ReturnType<typeof restoreComposerDraft>)=>{const next={content:value.snapshot.content,markdown:value.snapshot.markdown!==false,imageWidths:value.snapshot.imageWidths||{}};latestMessage.current=next;messageIntentRef.current=value.intent;setMessageIntent(value.intent);setContent(next.content);setMarkdown(next.markdown);setMessageWidths(next.imageWidths);};
   const uploads=useComposerUploads();
-  const query=useForumQuery({kind:'notifications',category},revision+(account.id||0)*100000,account.status==='signed-in');
-  const conversation=useForumQuery({kind:'conversation',memberId:peer?.id||0},revision+(account.id||0)*100000,account.status==='signed-in'&&Boolean(peer));
+  const query=useForumQuery({kind:'notifications',category},revision+(account.id||0)*100000,account.status==='signed-in',String(account.id||0)+':'+category);
+  const conversation=useForumQuery({kind:'conversation',memberId:peer?.id||0},revision+(account.id||0)*100000,account.status==='signed-in'&&Boolean(peer),String(account.id||0)+':'+(peer?.id||0));
   const recentSnapshot=useRef<{owner?:number;rows:NonNullable<ForumQueryResult['conversations']>}>({rows:[]});
   const flashTimers=useRef(new Map<string,ReturnType<typeof setTimeout>>());
   const initialRoute=useRef(initialPeer?.id);
@@ -144,7 +157,7 @@ export function NotificationsPanel({account,onBack,onOpenPost,onMember,onLogin,o
   useEffect(()=>{if(query.data?.conversations)setReadIds(values=>values.some(value=>value.startsWith('messages:'))?values.filter(value=>!value.startsWith('messages:')):values);},[query.data?.conversations]);
   useEffect(()=>{if(!selectionMade.current&&unread)setCategory(preferredInboxCategory(unread));},[unread?.mentions,unread?.replies,unread?.messages]);
   useEffect(()=>{let live=true;setContacts([]);setReadIds([]);setReadFlash([]);setMarkBusy([]);setMarkErrors({});marking.current.clear();for(const timer of flashTimers.current.values())clearTimeout(timer);flashTimers.current.clear();if(account.id)void window.seekdesk.readConversationContacts(account.id).then(rows=>{if(live)setContacts(rows);}).catch(()=>{});return()=>{live=false;};},[account.id]);
-  useEffect(()=>{if(!account.id||!query.data?.conversations?.length)return;let live=true;const owner=account.id;void (async()=>{let rows:ConversationContact[]=[];for(const item of [...query.data!.conversations!].reverse()){if(!live)return;rows=await window.seekdesk.rememberConversationContact({id:item.id,name:item.name},owner);}if(live)setContacts(rows);})().catch(()=>{});return()=>{live=false;};},[account.id,query.data?.conversations]);
+  useEffect(()=>{if(!account.id||!query.data?.conversations?.length)return;let live=true;const owner=account.id,ordered=[...query.data.conversations].reverse().map(item=>({id:item.id,name:item.name}));void (async()=>{if(window.seekdesk.rememberConversationContacts){const rows=await window.seekdesk.rememberConversationContacts(ordered,owner);if(live)setContacts(rows);return;}let rows:ConversationContact[]=[];for(const item of ordered){if(!live)return;rows=await window.seekdesk.rememberConversationContact(item,owner);}if(live)setContacts(rows);})().catch(()=>{});return()=>{live=false;};},[account.id,query.data?.conversations]);
   useEffect(()=>{if(!account.id||!peer)return;let live=true;const owner=account.id,name=conversation.data?.messages?.find(row=>row.peerName)?.peerName||peer.name;void window.seekdesk.rememberConversationContact({id:peer.id,name:name.startsWith('UID ')?'':name},owner).then(rows=>{if(live)setContacts(rows);}).catch(()=>{});return()=>{live=false;};},[account.id,peer?.id,peer?.name,conversation.data?.messages]);
   useEffect(()=>{draftLoaded.current='';messageEdited.current=0;messageIntentRef.current=0;setMessageIntent(0);sending.current=false;setBusy(false);setContent('');setMessageWidths({});setMarkdown(true);setMessageDraftError('');},[peer?.id,account.id]);
   useEffect(()=>{let live=true;setMessageDraftError('');setMessageDraftLoading(Boolean(peer&&account.id));if(peer&&account.id)void window.seekdesk.loadDraft('message:'+peer.id,account.id).then(value=>{if(live){draftLoaded.current=account.id+':message:'+peer.id;if(messageEdited.current===0)applyMessageDraft(restoreComposerDraft(account.id!,'message:'+peer.id,{content:value?.content||'',markdown:value?.markdown!==false,imageWidths:value?.imageWidths||{}}));}}).catch(error=>{if(live)setMessageDraftError(errorMessage(error));}).finally(()=>{if(live)setMessageDraftLoading(false);});return()=>{live=false;};},[peer?.id,account.id,messageDraftRetry]);

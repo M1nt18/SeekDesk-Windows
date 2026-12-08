@@ -54,16 +54,27 @@ export class ParityStore{
   }
   private contact(input:unknown):ConversationContact{if(!input||typeof input!=='object')throw new Error('私信联系人无效');const row=input as Record<string,unknown>;if(!Number.isSafeInteger(row.id)||Number(row.id)<1||Number(row.id)>9999999999||typeof row.name!=='string'||row.name.length>200||/[\x00-\x1f]/.test(row.name))throw new Error('私信联系人无效');return {id:Number(row.id),name:row.name.trim()};}
   readConversationContacts(owner:number|undefined):ConversationContact[]{this.assertReadable();return owner?structuredClone(this.contacts[String(owner)]||[]):[];}
-  async rememberConversationContact(owner:number|undefined,input:unknown):Promise<ConversationContact[]>{
-    this.assertReadable();if(!Number.isSafeInteger(owner)||!owner||owner<1||owner>9999999999)throw new Error('请确认登录账号后保存联系人');const candidate=this.contact(input);
+  async rememberConversationContacts(owner:number|undefined,inputs:unknown):Promise<ConversationContact[]>{
+    this.assertReadable();if(!Number.isSafeInteger(owner)||!owner||owner<1||owner>9999999999)throw new Error('请确认登录账号后保存联系人');
+    if(!Array.isArray(inputs)||inputs.length>500)throw new Error('私信联系人列表无效');
+    const candidates=inputs.map(item=>this.contact(item));
     const task=this.queue.catch(()=>{}).then(async()=>{
-      if(candidate.id===owner)return this.readConversationContacts(owner);
-      const key=String(owner),previous=this.contacts[key]||[],contact={...candidate},known=previous.find(row=>row.id===contact.id);
-      if(!contact.name&&known)contact.name=known.name;
-      const rows=[contact,...previous.filter(row=>row.id!==contact.id)].slice(0,500),next={...this.contacts,[key]:rows};
+      const key=String(owner),previous=this.contacts[key]||[];
+      let rows=[...previous];
+      for(const candidate of candidates){
+        if(candidate.id===owner)continue;
+        const contact={...candidate},known=rows.find(row=>row.id===contact.id);
+        if(!contact.name&&known)contact.name=known.name;
+        rows=[contact,...rows.filter(row=>row.id!==contact.id)].slice(0,500);
+      }
+      const next={...this.contacts,[key]:rows};
       if(JSON.stringify(rows)!==JSON.stringify(previous)){await this.persist({contacts:next});this.contacts=next;}
       return this.readConversationContacts(owner);
     });this.queue=task;return task;
+  }
+  async rememberConversationContact(owner:number|undefined,input:unknown):Promise<ConversationContact[]>{
+    this.assertReadable();if(!Number.isSafeInteger(owner)||!owner||owner<1||owner>9999999999)throw new Error('请确认登录账号后保存联系人');const candidate=this.contact(input);
+    return this.rememberConversationContacts(owner,[candidate]);
   }
   commitHistory(input:unknown){const next=validateHistory(input);const task=this.queue.catch(()=>{}).then(async()=>{await this.persist({history:next});this.history=next;});this.queue=task;return task;}
   async loadReceipts(){
