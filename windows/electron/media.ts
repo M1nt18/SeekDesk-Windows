@@ -4,15 +4,17 @@ import fs from 'node:fs/promises';
 import path from 'node:path';
 import {randomUUID} from 'node:crypto';
 import {lookup} from 'node:dns/promises';
+import {isIP} from 'node:net';
 import sharp from 'sharp';
 import type {ImageUploadInput,MediaSettings,StickerItem,UploadedImage,ReaderImage} from '../shared/parity';
 import {officialStickers} from './parity-forum';
 import {scanImageLinks,replaceImageLinks} from './image-links';
+import {atomicWriteFile} from './atomic-write';
 
 const maxBytes=100*1024*1024;
 interface LocalSticker {id:string;name:string;group:string;file:string;mime:string}
 interface MediaSnapshot {key?:string;keyCipher?:string;width:number;stickers:LocalSticker[]}
-interface MediaDependencies {persistence?:Pick<typeof fs,'mkdir'|'writeFile'|'rename'>;readFile?:typeof fs.readFile;fetchImage?:typeof fetch;encryption?:Pick<typeof safeStorage,'isEncryptionAvailable'|'encryptString'|'decryptString'>;dialogs?:Pick<typeof dialog,'showOpenDialog'>}
+interface MediaDependencies {persistence?:Pick<typeof fs,'mkdir'|'writeFile'|'rename'>&{unlink?:typeof fs.unlink};readFile?:typeof fs.readFile;fetchImage?:typeof fetch;uploadFetch?:typeof fetch;isProxyActive?:(url:string)=>Promise<boolean>;encryption?:Pick<typeof safeStorage,'isEncryptionAvailable'|'encryptString'|'decryptString'>;dialogs?:Pick<typeof dialog,'showOpenDialog'>}
 const mimes:Record<string,string>={'.png':'image/png','.jpg':'image/jpeg','.jpeg':'image/jpeg','.webp':'image/webp','.gif':'image/gif','.bmp':'image/bmp'};
 function validWidth(input:unknown,allowZero=true):number{if(typeof input!=='number'||!Number.isInteger(input)||input<(allowZero?0:32)||input>8192)throw new Error('图片宽度须为 32–8192 像素（0 为原图）');return input;}
 async function assertImage(buffer:Buffer){if(buffer.length<8||buffer.length>maxBytes)throw new Error('图片为空或超过 100 MB');const metadata=await sharp(buffer,{limitInputPixels:100000000}).metadata();const width=metadata.width,height=metadata.height;if(!width||!height||width>100000||height>100000||width*height>100000000)throw new Error('图片像素过大');return {width,height,pages:metadata.pages||1};}
@@ -31,7 +33,11 @@ function isPrivateAddress(raw:string):boolean{
   if(mappedHex){const hi=parseInt(mappedHex[1],16),lo=parseInt(mappedHex[2],16);return isPrivateIpv4(`${hi>>8}.${hi&255}.${lo>>8}.${lo&255}`);}
   return /^(?:fc|fd|fe[89ab]|fe[cdef]|ff|64:ff9b:)/i.test(address);
 }
-async function publicImageUrl(input:string){const url=new URL(input);if(url.protocol!=='https:'||url.username||url.password||url.port&&url.port!=='443'||url.href.length>4096)throw new Error('图片链接无效');const host=url.hostname.toLowerCase();if(host==='localhost'||host.endsWith('.local')||host.startsWith('['))throw new Error('图片链接必须为公开 HTTPS 地址');const records=await lookup(host,{all:true});if(!records.length||records.some(({address})=>isPrivateAddress(address)))throw new Error('禁止读取本机或内网图片');return url.href;}
+function isBenchmarkFakeIp(address:string):boolean{
+  const parts=address.split('.').map(Number);
+  return parts.length===4&&parts[0]===198&&(parts[1]===18||parts[1]===19);
+}
+async function publicImageUrl(input:string,isProxyActive?:(url:string)=>Promise<boolean>){const url=new URL(input);if(url.protocol!=='https:'||url.username||url.password||url.port&&url.port!=='443'||url.href.length>4096)throw new Error('图片链接无效');const host=url.hostname.toLowerCase();if(host==='localhost'||host.endsWith('.local')||host.startsWith('['))throw new Error('图片链接必须为公开 HTTPS 地址');if(isIP(host)){if(isPrivateAddress(host))throw new Error('禁止读取本机或内网图片');return url.href;}if(isProxyActive&&await isProxyActive(url.href).catch(()=>false))return url.href;const records=await lookup(host,{all:true});const fqdn=host.includes('.');if(!records.length||records.some(({address})=>isPrivateAddress(address)&&!(fqdn&&isBenchmarkFakeIp(address))))throw new Error('禁止读取本机或内网图片');return url.href;}
 async function limitedBody(response:Response){const length=Number(response.headers.get('content-length'));if(length>maxBytes)throw new Error('图片超过 100 MB');const reader=response.body?.getReader();if(!reader)throw new Error('图片内容为空');const chunks:Uint8Array[]=[];let size=0;while(true){const {done,value}=await reader.read();if(done)break;size+=value.byteLength;if(size>maxBytes){await reader.cancel();throw new Error('图片超过 100 MB');}chunks.push(value);}return Buffer.concat(chunks);}
 export class MediaService{
   private imageCache=new ImageCache<ReaderImage>(image=>Buffer.byteLength(image.data));
@@ -43,7 +49,7 @@ export class MediaService{
   async load(){try{const row=JSON.parse(await (this.dependencies.readFile||fs.readFile)(path.join(this.directory,'media.json'),'utf8'));if(!row||typeof row!=='object'||Array.isArray(row))throw Error('invalid media config');if(row.key!==undefined&&typeof row.key!=='string')throw Error('invalid media credential');if(typeof row.key==='string'){this.keyCipher=row.key;if(this.encryption.isEncryptionAvailable())try{this.key=this.encryption.decryptString(Buffer.from(row.key,'base64'));}catch{/* Retain the opaque ciphertext until explicit replacement/removal. */}}this.width=validWidth(row.width??0);if(Array.isArray(row.stickers))this.stickers=row.stickers.slice(0,1000).filter((s:LocalSticker)=>s&&/^[a-f0-9-]{36}$/.test(s.id)&&typeof s.name==='string'&&typeof s.group==='string'&&/^[a-f0-9-]{36}\.(png|jpg|jpeg|gif|webp|bmp)$/.test(s.file)&&Object.values(mimes).includes(s.mime));}catch(error){if((error as NodeJS.ErrnoException).code!=='ENOENT')this.problem='图床配置无法读取，原文件已保留；请修复后重新启动应用';}}
   settings():MediaSettings{return {hasApiKey:!!this.key,defaultImageWidth:this.width,...(this.keyCipher&&!this.key?{credentialError:'已保存的图床密钥暂时无法解密，密文已保留；请重新配置或明确清除'}:{}),...(this.problem?{storageWarning:this.problem}:{})};}
   private async publicImage(input:string,signal=AbortSignal.timeout(30000)){
-    const source=new URL(await publicImageUrl(input));
+    const source=new URL(await publicImageUrl(input,this.dependencies.isProxyActive));
     // Speedtest permanently redirects its old mobile result PNG links on the same host.
     if(source.origin==='https://www.speedtest.net'&&!source.search&&/^\/my-result\/a\/\d+\.png$/.test(source.pathname)){
       source.pathname=source.pathname.replace('/my-result/','/result/');
@@ -53,7 +59,7 @@ export class MediaService{
       let response:Response;try{response=await (this.dependencies.fetchImage||fetch)(url,{method:'GET',credentials:'omit',redirect:'manual',cache:'no-cache',signal});}catch{if(signal.aborted)throw Error('图片读取已取消或超时');throw Error('图片连接失败，请重试或查看原图；客户端将沿用系统代理与证书设置');}
       if([301,302,303,307,308].includes(response.status)){
         const location=response.headers.get('location');await response.body?.cancel().catch(()=>{});if(!location||hop===3)throw Error('图片跳转次数过多或地址无效，请查看原图');
-        url=await publicImageUrl(new URL(location,url).href);continue;
+        url=await publicImageUrl(new URL(location,url).href,this.dependencies.isProxyActive);continue;
       }
       if(!response.ok){await response.body?.cancel().catch(()=>{});throw Error('图片服务器返回 HTTP '+response.status+'，请重试或查看原图');}return {response,url};
     }throw Error('图片地址不可读取');
@@ -76,9 +82,9 @@ export class MediaService{
   }
   private snapshot():MediaSnapshot{return {key:this.key,keyCipher:this.keyCipher,width:this.width,stickers:[...this.stickers]};}
   private serialize<T>(operation:()=>Promise<T>):Promise<T>{const task=this.queue.catch(()=>{}).then(operation);this.queue=task;return task;}
-  private async save(next:MediaSnapshot){if(this.problem)throw Error(this.problem);const snapshot=JSON.stringify({key:next.keyCipher,width:next.width,stickers:next.stickers});await this.persistence.mkdir(this.directory,{recursive:true});const target=path.join(this.directory,'media.json');await this.persistence.writeFile(target+'.tmp',snapshot);await this.persistence.rename(target+'.tmp',target);this.key=next.key;this.keyCipher=next.keyCipher;this.width=next.width;this.stickers=next.stickers;}
+  private async save(next:MediaSnapshot){if(this.problem)throw Error(this.problem);const snapshot=JSON.stringify({key:next.keyCipher,width:next.width,stickers:next.stickers});const target=path.join(this.directory,'media.json');await atomicWriteFile(this.persistence,target,snapshot);this.key=next.key;this.keyCipher=next.keyCipher;this.width=next.width;this.stickers=next.stickers;}
   async upload(input:ImageUploadInput):Promise<UploadedImage>{if(!input||typeof input.name!=='string'||input.name.length>255||typeof input.mime!=='string'||!Object.values(mimes).includes(input.mime)||!(Array.isArray(input.bytes)||input.bytes instanceof Uint8Array)||input.bytes.length>maxBytes||input.bytes.some(byte=>!Number.isInteger(byte)||byte<0||byte>255))throw new Error('上传图片参数无效');return this.uploadBuffer(Buffer.from(input.bytes),input.mime,input.name,input.width===undefined?this.width:validWidth(input.width));}
-  private async uploadBuffer(buffer:Buffer,mime:string,name:string,width:number):Promise<UploadedImage>{if(!this.key)throw new Error('请先在图片设置中配置 NodeImage API Key');const prepared=await resize(buffer,mime,width),form=new FormData();form.set('image',new Blob([new Uint8Array(prepared.buffer)],{type:prepared.mime}),name.replace(/[^\p{L}\p{N}._-]/gu,'_')||'image.png');let response:Response;try{response=await fetch('https://api.nodeimage.com/api/upload',{method:'POST',headers:{'X-API-Key':this.key},body:form,redirect:'error',credentials:'omit',signal:AbortSignal.timeout(90000)});}catch{throw new Error('图片上传未完成，请检查网络和 API Key 后重试');}const json=await response.json().catch(()=>null) as {success?:boolean;links?:{direct?:string};message?:string}|null;if(!response.ok||json?.success!==true||!json.links?.direct)throw new Error('图床未确认上传成功'+(json?.message?'：'+String(json.message).slice(0,200):''));const url=new URL(json.links.direct);if(url.protocol!=='https:'||url.username||url.password)throw new Error('图床返回无效链接');return {url:url.href,width:prepared.width,height:prepared.height};}
+  private async uploadBuffer(buffer:Buffer,mime:string,name:string,width:number):Promise<UploadedImage>{if(!this.key)throw new Error('请先在图片设置中配置 NodeImage API Key');const prepared=await resize(buffer,mime,width),form=new FormData();form.set('image',new Blob([new Uint8Array(prepared.buffer)],{type:prepared.mime}),name.replace(/[^\p{L}\p{N}._-]/gu,'_')||'image.png');let response:Response;try{response=await (this.dependencies.uploadFetch||fetch)('https://api.nodeimage.com/api/upload',{method:'POST',headers:{'X-API-Key':this.key},body:form,redirect:'error',credentials:'omit',signal:AbortSignal.timeout(90000)});}catch{throw new Error('图片上传未完成，请检查网络和 API Key 后重试');}const json=await response.json().catch(()=>null) as {success?:boolean;links?:{direct?:string};message?:string}|null;if(!response.ok||json?.success!==true||!json.links?.direct)throw new Error('图床未确认上传成功'+(json?.message?'：'+String(json.message).slice(0,200):''));const url=new URL(json.links.direct);if(url.protocol!=='https:'||url.username||url.password)throw new Error('图床返回无效链接');return {url:url.href,width:prepared.width,height:prepared.height};}
   async prepare(content:string,widths:Record<string,number>){
     if(typeof content!=='string'||content.length>200000||!widths||typeof widths!=='object'||Object.keys(widths).length>100)throw new Error('待发送图片参数无效');
     const destinations=new Set(scanImageLinks(content).map(link=>link.url)),replacements:Record<string,string>=Object.create(null);

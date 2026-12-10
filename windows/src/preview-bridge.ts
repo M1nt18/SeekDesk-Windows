@@ -105,6 +105,9 @@ export function installPreviewBridge() {
     openOfficial: async () => {}, closeOfficial: async () => {}, reloadOfficial: async () => {}, setOfficialBounds: async () => {},
     openCalculator: async () => {}, openScriptSettings: async () => {}, openExternal: async () => {}, toggleBossKey: async () => {},
     windowAction: () => {},
+    getWindowMaximized: async () => false,
+    onWindowMaximizedChange: noop,
+    onNavigateBack: noop,
     onAccountChange: noop, onOfficialChange: noop, onExtensionsChange: noop, onBossKey: noop, onOpenPost: noop, onUpdateChange: noop, onBeforeUpdateInstall: noop,
   };
   window.seekdesk = api;

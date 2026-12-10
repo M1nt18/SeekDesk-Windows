@@ -27,8 +27,8 @@ export function TabBar({tabs,activeId,fullPage,overviewOpen,effectiveListHidden,
   return <div className="tab-bar">
     <button className="tab-utility" aria-label="返回总览" onClick={onOverview}><ArrowLeft size={16}/><span>返回总览</span></button>
     <button className="tab-utility list-toggle" aria-label={effectiveListHidden?'展开列表':'收起列表'} aria-expanded={!effectiveListHidden} onClick={onToggleList}>{effectiveListHidden?<PanelLeftOpen size={17}/>:<PanelLeftClose size={17}/>}<span>{effectiveListHidden?'展开列表':'收起列表'}</span></button>
-    <div className="tabs" role="tablist" aria-label="已打开的帖子">
-      {overviewOpen&&<div className={`overview-tab-wrap${!activeId&&!fullPage?' current':''}`}>
+    <div className="tabs" role="tablist" aria-label="已打开的帖子" onWheel={event=>{if(Math.abs(event.deltaY)>Math.abs(event.deltaX)&&event.currentTarget.scrollWidth>event.currentTarget.clientWidth){event.preventDefault();event.currentTarget.scrollLeft+=event.deltaY;}}}>
+      {overviewOpen&&<div className={`overview-tab-wrap${!activeId&&!fullPage?' current':''}`} onMouseDown={event=>{if(event.button===1)event.preventDefault();}} onAuxClick={event=>{if(event.button===1){event.preventDefault();onCloseOverview();}}}>
         <button role="tab" aria-label="阅读总览" aria-selected={!activeId&&!fullPage} className="overview-tab" onClick={onSelectOverview}><BookOpen size={16}/><span>阅读总览</span></button>
         <IconButton label="关闭阅读总览" onClick={onCloseOverview}><X size={14}/></IconButton>
       </div>}
@@ -37,6 +37,8 @@ export function TabBar({tabs,activeId,fullPage,overviewOpen,effectiveListHidden,
         onDragEnd={()=>{draggedTab.current=null;}}
         onDragOver={event=>event.preventDefault()}
         onDrop={event=>{event.preventDefault();const source=draggedTab.current;if(source&&source!==tab.id)onReorder(source,tab.id);draggedTab.current=null;}}
+        onMouseDown={event=>{if(event.button===1)event.preventDefault();}}
+        onAuxClick={event=>{if(event.button===1){event.preventDefault();onCloseTab(tab.id);}}}
         data-tab-id={tab.id}
         onContextMenu={event=>{event.preventDefault();const rect=event.currentTarget.getBoundingClientRect();onContextMenu({post:tab,tab:true,x:Math.min(event.clientX||rect.left,window.innerWidth-230),y:Math.min(event.clientY||rect.bottom,window.innerHeight-190)});}}
         className={`reading-tab${activeId===tab.id&&!fullPage?' current':''}`}>

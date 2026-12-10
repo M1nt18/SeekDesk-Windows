@@ -155,6 +155,9 @@ export interface SeekDeskAPI extends ParityAPI,DesktopAPI,UserProfilesAPI,Readin
   saveSettings(settings: Settings): Promise<Settings>;
   saveWorkspace(workspace: SavedWorkspace): Promise<void>;
   windowAction(action: 'minimize' | 'maximize' | 'close'): void;
+  getWindowMaximized?(): Promise<boolean>;
+  onWindowMaximizedChange?(callback: (maximized: boolean) => void): () => void;
+  onNavigateBack?(callback: () => void): () => void;
   onAccountChange(callback: (account: AccountState) => void): () => void;
   onOfficialChange(callback: (state: OfficialViewState) => void): () => void;
 }

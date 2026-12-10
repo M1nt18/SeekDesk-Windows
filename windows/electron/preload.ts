@@ -86,6 +86,17 @@ const api: SeekDeskAPI = {
   saveSettings: settings => ipcRenderer.invoke('app:settings', settings),
   saveWorkspace: workspace => ipcRenderer.invoke('app:workspace', workspace),
   windowAction: action => ipcRenderer.send('app:window', action),
+  getWindowMaximized: () => ipcRenderer.invoke('app:window-maximized'),
+  onWindowMaximizedChange: callback => {
+    const handler = (_event: Electron.IpcRendererEvent, maximized: boolean) => callback(Boolean(maximized));
+    ipcRenderer.on('app:window-maximized', handler);
+    return () => ipcRenderer.removeListener('app:window-maximized', handler);
+  },
+  onNavigateBack: callback => {
+    const handler = () => callback();
+    ipcRenderer.on('app:navigate-back', handler);
+    return () => ipcRenderer.removeListener('app:navigate-back', handler);
+  },
   onAccountChange: callback => {
     const handler = (_event: Electron.IpcRendererEvent, state: AccountState) => callback(state);
     ipcRenderer.on('forum:account-change', handler);

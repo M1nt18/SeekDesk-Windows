@@ -1,5 +1,6 @@
 import fs from 'node:fs/promises';
 import path from 'node:path';
+import {atomicWriteFile} from './atomic-write';
 import type { Settings, SavedWorkspace } from '../shared/types';
 import { normalizePostUrl } from './forum';
 
@@ -84,9 +85,7 @@ export class Store {
   private async persist(settings:Settings,workspace:SavedWorkspace,blockedUsers:number[]) {
     if(this.problem)throw Error(this.problem);
     const snapshot=JSON.stringify({settings,workspace:settings.restoreTabs?workspace:{tabs:[],activeId:null,overviewOpen:workspace.overviewOpen??true,listHidden:workspace.listHidden===true},blockedUsers},null,2);
-    await this.io.mkdir(this.directory,{recursive:true});
     const target=path.join(this.directory,'preferences.json');
-    await this.io.writeFile(target+'.tmp',snapshot,'utf8');
-    await this.io.rename(target+'.tmp',target);
+    await atomicWriteFile(this.io,target,snapshot,'utf8');
   }
 }

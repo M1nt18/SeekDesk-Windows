@@ -1,6 +1,7 @@
 import fs from 'node:fs/promises';
 import path from 'node:path';
 import {createHash} from 'node:crypto';
+import {atomicWriteFile} from './atomic-write';
 import type {ConversationContact,DraftValue,ExtensionsState,ParitySettings,SearchHistory} from '../shared/parity';
 import {defaultExtensions,sanitizeExtensions} from './extensions';
 import {SIDEBAR_STANDARD,SIDEBAR_MIN,SIDEBAR_MAX,clampSidebarWidth} from '../shared/layout';
@@ -92,7 +93,7 @@ export class ParityStore{
   private async flushReceipts(){
     if(!this.pendingReceipts.size)return;if(this.receiptProblem)throw Error(this.receiptProblem);
     const pending=new Map(this.pendingReceipts),next={...this.receipts,...Object.fromEntries(pending)},entries=Object.fromEntries(Object.entries(next).sort(([,a],[,b])=>b.acceptedAt-a.acceptedAt).filter(([scope],index)=>index<2000||Boolean(this.drafts[scope.slice(0,scope.indexOf(':'))]?.[scope.slice(scope.indexOf(':')+1)])));
-    await this.io.mkdir(this.directory,{recursive:true});const target=path.join(this.directory,'reply-receipts.json');await this.io.writeFile(target+'.tmp',JSON.stringify({version:1,entries}));await this.io.rename(target+'.tmp',target);this.receipts=entries;for(const [scope,receipt]of pending)if(this.pendingReceipts.get(scope)===receipt)this.pendingReceipts.delete(scope);
+    const target=path.join(this.directory,'reply-receipts.json');await atomicWriteFile(this.io,target,JSON.stringify({version:1,entries}));this.receipts=entries;for(const [scope,receipt]of pending)if(this.pendingReceipts.get(scope)===receipt)this.pendingReceipts.delete(scope);
   }
   async retryReplyCleanup(owner:number,key:string){this.key(key);await this.persistPendingReceipt(owner+':'+key);const draft=this.drafts[String(owner)]?.[key];if(draft&&this.wasSubmitted(owner,key,draft))await this.saveDraft(owner,key,null);}
   save(){this.queue=this.queue.catch(()=>{}).then(()=>this.persist());return this.queue;}
@@ -110,7 +111,7 @@ export class ParityStore{
     this.assertReadable();
     await this.flushReceipts();
     const snapshot=JSON.stringify({appearance:overrides.appearance??this.appearance,extensions:overrides.extensions??this.extensions,history:overrides.history??this.history,drafts:overrides.drafts??this.drafts,contacts:overrides.contacts??this.contacts});
-    await this.io.mkdir(this.directory,{recursive:true});const target=path.join(this.directory,'workspace-features.json');
-    await this.io.writeFile(target+'.tmp',snapshot);await this.io.rename(target+'.tmp',target);
+    const target=path.join(this.directory,'workspace-features.json');
+    await atomicWriteFile(this.io,target,snapshot);
   }
 }

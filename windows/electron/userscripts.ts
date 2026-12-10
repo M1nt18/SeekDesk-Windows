@@ -3,6 +3,7 @@ import path from 'node:path';
 import type {IpcMain,IpcMainInvokeEvent,WebContents} from 'electron';
 import {isOfficialUrl} from './forum';
 import type {ProCredentials,ProState} from '../shared/pro';
+import {atomicWriteFile} from './atomic-write';
 
 export const USERSCRIPT_WORLD=1004;
 export const NODESEEK_PRO_VERSION='1.0.8';
@@ -90,6 +91,7 @@ export interface UserscriptHostOptions {
   vendorDirectory?:string;
   storageProtection?:{isEncryptionAvailable:()=>boolean;encryptString:(value:string)=>Buffer;decryptString:(value:Buffer)=>string};
   fileSystem?:Pick<typeof fs,'readFile'|'writeFile'|'mkdir'|'rename'|'unlink'>;
+  fetchRemote?:typeof fetch;
   onManageCredentials?:()=>void;
   onState?:(state:ProState)=>void;
 }
@@ -159,8 +161,7 @@ export class UserscriptHost {
       return {protected:'seekdesk-dpapi-v1',data:protection.encryptString(value).toString('base64')};
     });
     const target=path.join(this.options.storageDirectory,'nodeseek-pro.json');
-    try{await this.io.mkdir(this.options.storageDirectory,{recursive:true});await this.io.writeFile(target+'.tmp',JSON.stringify(encoded),'utf8');await this.io.rename(target+'.tmp',target);}
-    finally{await this.io.unlink(target+'.tmp').catch(()=>{});}
+    await atomicWriteFile(this.io,target,JSON.stringify(encoded),'utf8');
   }
   private commit(update:(previous:Stored)=>Stored) {
     const task=this.queue.catch(()=>{}).then(async()=>{
@@ -222,7 +223,7 @@ export class UserscriptHost {
       }
       // This fetch has no Electron forum session, no Cookie header, and rejects
       // redirects so a configured API key cannot be forwarded to another host.
-      const response=await fetch(request.url,{method:request.method,headers,body,credentials:'omit',redirect:'error',signal:controller.signal});
+      const response=await (this.options.fetchRemote||fetch)(request.url,{method:request.method,headers,body,credentials:'omit',redirect:'error',signal:controller.signal});
       if(!response.body) return {status:response.status,responseText:'',response:null,responseHeaders:'',finalUrl:request.url};
       const reader=response.body.getReader();const chunks:Uint8Array[]=[];let size=0;
       while(true) {const {done,value}=await reader.read();if(done)break;size+=value.length;if(size>MAX_REQUEST){await reader.cancel();throw new Error('脚本响应超过 8MB');}chunks.push(value);}

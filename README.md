@@ -14,16 +14,16 @@
 <p align="center">
   <img src="https://img.shields.io/badge/platform-Windows%2010%20%2F%2011-0078D4" alt="Windows 10 / 11">
   <img src="https://img.shields.io/badge/architecture-x64-555555" alt="x64">
-  <img src="https://img.shields.io/badge/version-0.1.7-2ea44f" alt="版本 0.1.7">
+  <img src="https://img.shields.io/badge/version-0.1.8-2ea44f" alt="版本 0.1.8">
   <img src="https://img.shields.io/badge/built%20with-Electron%20%2B%20React%20%2B%20TypeScript-3178c6" alt="Electron + React + TypeScript">
   <img src="https://img.shields.io/badge/license-GPL--3.0--only-blue" alt="GPL-3.0-only">
   <a href="https://github.com/M1nt18/SeekDesk-Windows/actions/workflows/windows-source.yml"><img src="https://github.com/M1nt18/SeekDesk-Windows/actions/workflows/windows-source.yml/badge.svg" alt="Windows 源码检查"></a>
 </p>
 
 <p align="center">
-  <a href="https://github.com/M1nt18/SeekDesk-Windows/releases/download/v0.1.7/SeekDesk-Windows-0.1.7-x64-Setup.exe">下载 Windows 安装包</a> ·
+  <a href="https://github.com/M1nt18/SeekDesk-Windows/releases/download/v0.1.8/SeekDesk-Windows-0.1.8-x64-Setup.exe">下载 Windows 安装包</a> ·
   <a href="https://github.com/M1nt18/SeekDesk-Windows">GitHub 项目</a> ·
-  <a href="https://github.com/M1nt18/SeekDesk-Windows/releases/tag/v0.1.7">0.1.7 版本说明</a> ·
+  <a href="https://github.com/M1nt18/SeekDesk-Windows/releases/tag/v0.1.8">0.1.8 版本说明</a> ·
   <a href="https://github.com/M1nt18/SeekDesk-Windows/issues">问题反馈</a> ·
   <a href="https://www.nodeseek.com/">NodeSeek</a>
 </p>
@@ -42,10 +42,10 @@
 </p>
 
 > [!IMPORTANT]
-> **0.1.7 提供 Windows x64 安装包、免安装压缩包，源码保留于代码仓库。** 从 [Releases](https://github.com/M1nt18/SeekDesk-Windows/releases/tag/v0.1.7) 下载，并使用同页 `SHA256SUMS.txt` 校验文件。当前安装包未进行 Windows 代码签名。
+> **0.1.8 提供 Windows x64 安装包、免安装压缩包，源码保留于代码仓库。** 从 [Releases](https://github.com/M1nt18/SeekDesk-Windows/releases/tag/v0.1.8) 下载，并使用同页 `SHA256SUMS.txt` 校验文件。当前安装包未进行 Windows 代码签名。
 
 > [!NOTE]
-> **0.1.7 重点优化页面、个人信息与私信界面加载速度**：引入 `profileWindow` 读写锁并发复用与纯 API 免整页重载、拦截第三方慢资源、批量 1 次落盘私信联系人、合并个人主页重复查询并实现私信静默刷新与 Markdown 渲染缓存。详见 [0.1.7 更新说明](windows/docs/releases/v0.1.7.md)。
+> **0.1.8 全面打磨 Windows 桌面原生体验**：修复右下角托盘与品牌图标比例/灰边并支持 6 色多 DPI 同步、移除默认菜单并补齐中文右键菜单、修复暗色模式漏白与启动闪白、统一全局细滚动条与 Windows 字体栈、补齐中键/滚轮/侧键/`F5`/`Ctrl+F` 键鼠习惯、路由图床与脚本请求走 Windows 系统代理并大幅精简安装包体积。详见 [0.1.8 更新说明](windows/docs/releases/v0.1.8.md)。
 
 > **从旧版升级**：0.1.2 安装版可在“设置 → 关于”检查并点击“立即更新”；0.1.1 使用旧界面的下载和重启按钮。早期没有更新器的旧包及免安装版请手动下载。历史文件保留于 [0.1.2 发布页](https://github.com/M1nt18/SeekDesk-Windows/releases/tag/v0.1.2)。
 

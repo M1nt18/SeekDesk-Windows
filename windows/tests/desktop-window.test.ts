@@ -46,7 +46,9 @@ class FakeApp extends EventEmitter {
 class FakeTray extends EventEmitter {
   destroyed=false;
   tooltip='';
+  icon: unknown;
   menu: MenuItemConstructorOptions[]=[];
+  setImage(icon: unknown) {this.icon=icon;}
   setToolTip(text: string) {this.tooltip=text;}
   setContextMenu(menu: MenuItemConstructorOptions[]) {this.menu=menu;}
   destroy() {this.destroyed=true;}
@@ -335,5 +337,27 @@ test('a refused final save keeps the window open and allows a later quit retry',
     assert.match(String(f.errors.at(-1)),/synthetic renderer save refusal/);
     await f.controller.quit();
     assert.equal(attempts,2);assert.equal(f.app.actualQuits,1);assert.equal(f.window.destroyed,true);
+  }finally{await f.cleanup();}
+});
+
+test('tray icon, tooltip updates, and double-click restore work before and after tray creation',async()=>{
+  let createdIcon:unknown;
+  const f=await fixture({createTray:(icon)=>{createdIcon=icon;return f.tray;}},{closeBehavior:'tray'});
+  try{
+    f.controller.attach(f.window);
+    f.controller.setTrayIcon('brands/teal.ico');
+    f.controller.setTrayToolTip('工作台');
+    f.window.requestClose();
+    assert.equal(createdIcon,'brands/teal.ico');
+    assert.equal(f.tray.tooltip,'工作台');
+    assert.equal(f.window.hidden,true);
+    f.controller.setTrayIcon('brands/green.ico');
+    f.controller.setTrayToolTip('SeekDesk Windows');
+    assert.equal(f.tray.icon,'brands/green.ico');
+    assert.equal(f.tray.tooltip,'SeekDesk Windows');
+    f.tray.emit('double-click');
+    assert.equal(f.window.hidden,false);
+    assert.equal(f.window.focused,true);
+    await f.controller.flush();
   }finally{await f.cleanup();}
 });

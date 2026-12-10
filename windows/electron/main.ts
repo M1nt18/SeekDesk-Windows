@@ -1,6 +1,7 @@
 import {anonymousImageFetch} from './image-network';
 import {randomUUID} from 'node:crypto';
-import { app, autoUpdater, BrowserWindow, WebContentsView, ipcMain, session, shell, clipboard, Notification, globalShortcut, nativeImage, dialog, screen, Tray, Menu, safeStorage, type Session, type IpcMainInvokeEvent, type WebContents } from 'electron';
+import {existsSync} from 'node:fs';
+import { app, autoUpdater, BrowserWindow, WebContentsView, ipcMain, session, shell, clipboard, Notification, globalShortcut, nativeImage, nativeTheme, dialog, screen, Tray, Menu, safeStorage, type Session, type IpcMainInvokeEvent, type WebContents, type MenuItemConstructorOptions } from 'electron';
 import path from 'node:path';
 import fs from 'node:fs/promises';
 import { pathToFileURL } from 'node:url';
@@ -163,12 +164,7 @@ function secureRemote(contents: WebContents, isOfficialView = false, background 
   contents.on('did-start-navigation',(_event,_url,inPlace,mainFrame)=>{
     if(mainFrame&&!inPlace)remoteNavigation.set(contents,{revision:(remoteNavigation.get(contents)?.revision||0)+1,identityEpoch});
   });
-  if (isOfficialView) contents.on('before-input-event',(event,input)=>{
-    if(input.type==='keyDown' && (input.control || input.meta) && input.key.toLowerCase()==='w') {
-      event.preventDefault();
-      closeOfficial();
-    }
-  });
+  if (isOfficialView) attachEmbeddedControls(contents);
   contents.setWindowOpenHandler(({url}) => {
     if(background)return {action:'deny'};
     if (isOfficialUrl(url)) {
@@ -236,7 +232,7 @@ async function openCalculator(){
   if(!calculatorView||calculatorView.webContents.isDestroyed()){
     const view=new WebContentsView({webPreferences:{session:calculatorSession,nodeIntegration:false,contextIsolation:true,sandbox:true,webSecurity:true,spellcheck:false}});
     calculatorView=view;view.setVisible(false);mainWindow.contentView.addChildView(view);
-    view.webContents.on('before-input-event',(event,input)=>{if(input.type==='keyDown'&&(input.control||input.meta)&&input.key.toLowerCase()==='w'){event.preventDefault();closeOfficial();}});
+    attachEmbeddedControls(view.webContents);
     view.webContents.setWindowOpenHandler(({url})=>{if(isCalculatorUrl(url))void view.webContents.loadURL(url).catch(()=>{});else{try{void shell.openExternal(safeHttp(url));}catch{}}return {action:'deny'};});
     view.webContents.on('will-navigate',(event,url)=>{if(!isCalculatorUrl(url)){event.preventDefault();try{void shell.openExternal(safeHttp(url));}catch{}}});
     view.webContents.on('will-redirect',(event,url,_inPlace,isMainFrame)=>{if(isMainFrame&&!isCalculatorUrl(url))event.preventDefault();});
@@ -525,9 +521,105 @@ async function writeForum(input:ForumWriteRequest,fromAttendance=false):Promise<
   const version=generation;if(!markRead)actionPending=true;
   try{const result=await onWebsite<ForumWriteResult>(requestPage(request),createWriteScript(request,owner),{timeout:40000,action:true,metadata:apiOnly,reuse:apiOnly});if(version!==generation||account.status!=='signed-in'||account.id!==owner)throw new Error('账号已变化，操作结果需在官方页面核对');return result;}finally{if(!markRead)actionPending=false;}
 }
-function toggleBoss(){const state=extensions.getState();if(!state.enabled.includes('office')||!state.installed.includes('office'))throw new Error('请先安装并启用办公伪装');bossVisible=!bossVisible;mainWindow?.setTitle(bossVisible?state.officeTitle:'SeekDesk');if(bossVisible)closeOfficial();mainWindow?.webContents.send('extensions:boss',bossVisible);}
-function configureBoss(enabled:boolean,state:ExtensionsState){if(bossShortcut)globalShortcut.unregister(bossShortcut);bossShortcut=undefined;if(enabled){const key='Control+Shift+'+state.officeKey;if(globalShortcut.register(key,()=>toggleBoss()))bossShortcut=key;}else if(bossVisible){bossVisible=false;mainWindow?.setTitle('SeekDesk');mainWindow?.webContents.send('extensions:boss',false);}}
-function applyBrandIcon(){if(!mainWindow)return;const icon=nativeImage.createFromPath(path.join(__dirname,'../../dist/brands',features.appearance.brand+'.png'));if(!icon.isEmpty())mainWindow.setIcon(icon);}
+function toggleBoss(){const state=extensions.getState();if(!state.enabled.includes('office')||!state.installed.includes('office'))throw new Error('请先安装并启用办公伪装');bossVisible=!bossVisible;mainWindow?.setTitle(bossVisible?state.officeTitle:'SeekDesk Windows');desktopWindow?.setTrayToolTip(bossVisible?state.officeTitle:'SeekDesk Windows');if(bossVisible)closeOfficial();mainWindow?.webContents.send('extensions:boss',bossVisible);}
+function configureBoss(enabled:boolean,state:ExtensionsState){if(bossShortcut)globalShortcut.unregister(bossShortcut);bossShortcut=undefined;if(enabled){const key='Control+Shift+'+state.officeKey;if(globalShortcut.register(key,()=>toggleBoss()))bossShortcut=key;}else if(bossVisible){bossVisible=false;mainWindow?.setTitle('SeekDesk Windows');desktopWindow?.setTrayToolTip('SeekDesk Windows');mainWindow?.webContents.send('extensions:boss',false);}}
+function resolveBrandIconPath(brand:string):string{
+  const safe=/^[a-z]+$/.test(brand)?brand:'blue';
+  const candidates=[
+    path.join(__dirname,'../../dist/brands',safe+'.ico'),
+    path.join(__dirname,'../../public/brands',safe+'.ico'),
+    path.join(__dirname,'../../build/icon.ico'),
+    path.join(__dirname,'../../dist/brands',safe+'.png'),
+  ];
+  return candidates.find(candidate=>existsSync(candidate))||path.join(__dirname,'../../build/icon.ico');
+}
+function applyBrandIcon(){
+  const iconPath=resolveBrandIconPath(features.appearance.brand);
+  desktopWindow?.setTrayIcon(iconPath);
+  if(!mainWindow||mainWindow.isDestroyed())return;
+  const icon=nativeImage.createFromPath(iconPath);
+  if(!icon.isEmpty())mainWindow.setIcon(icon);
+}
+function windowBackgroundColor():string{return nativeTheme.shouldUseDarkColors?'#191d25':'#f6f7f9';}
+function applyNativeTheme(){
+  const mode=store?.settings.theme;
+  if(mode==='light'||mode==='dark'||mode==='system')nativeTheme.themeSource=mode;
+  if(mainWindow&&!mainWindow.isDestroyed())mainWindow.setBackgroundColor(windowBackgroundColor());
+}
+function attachContextMenu(contents:WebContents,isRemote:boolean){
+  contents.on('context-menu',(_event,params)=>{
+    const items:MenuItemConstructorOptions[]=[];
+    if(isRemote){
+      items.push(
+        {label:'后退',enabled:contents.navigationHistory.canGoBack(),click:()=>contents.navigationHistory.goBack()},
+        {label:'前进',enabled:contents.navigationHistory.canGoForward(),click:()=>contents.navigationHistory.goForward()},
+        {label:'刷新',click:()=>contents.reload()},
+      );
+      if(params.linkURL){
+        items.push({type:'separator'},{label:'复制链接地址',click:()=>clipboard.writeText(params.linkURL)});
+      }
+    }
+    const hasSelection=Boolean(params.selectionText?.trim());
+    if(params.isEditable){
+      if(items.length)items.push({type:'separator'});
+      items.push(
+        {label:'撤销',enabled:params.editFlags.canUndo,click:()=>contents.undo()},
+        {label:'重做',enabled:params.editFlags.canRedo,click:()=>contents.redo()},
+        {type:'separator'},
+        {label:'剪切',enabled:params.editFlags.canCut,click:()=>contents.cut()},
+        {label:'复制',enabled:params.editFlags.canCopy,click:()=>contents.copy()},
+        {label:'粘贴',enabled:params.editFlags.canPaste,click:()=>contents.paste()},
+        {type:'separator'},
+        {label:'全选',enabled:params.editFlags.canSelectAll,click:()=>contents.selectAll()},
+      );
+    }else if(hasSelection){
+      if(items.length)items.push({type:'separator'});
+      items.push({label:'复制',click:()=>contents.copy()});
+    }
+    if(!items.length)return;
+    const win=mainWindow&&!mainWindow.isDestroyed()?mainWindow:undefined;
+    Menu.buildFromTemplate(items).popup(win?{window:win}:undefined);
+  });
+}
+function attachEmbeddedControls(contents:WebContents){
+  attachContextMenu(contents,true);
+  contents.on('before-input-event',(event,input)=>{
+    if(input.type!=='keyDown')return;
+    const key=input.key.toLowerCase();
+    if((input.control||input.meta)&&key==='w'){event.preventDefault();closeOfficial();return;}
+    if(key==='escape'&&!input.control&&!input.alt&&!input.meta){event.preventDefault();closeOfficial();return;}
+    if(key==='f5'||((input.control||input.meta)&&key==='r')){event.preventDefault();contents.reload();return;}
+    if(input.alt&&!input.control&&!input.meta&&key==='arrowleft'&&contents.navigationHistory.canGoBack()){event.preventDefault();contents.navigationHistory.goBack();return;}
+    if(input.alt&&!input.control&&!input.meta&&key==='arrowright'&&contents.navigationHistory.canGoForward()){event.preventDefault();contents.navigationHistory.goForward();}
+  });
+}
+const activeNotifications=new Set<Notification>();
+let pendingMatchHits:Post[]=[];
+let matchToastTimer:ReturnType<typeof setTimeout>|undefined;
+function queueMatchNotification(post:Post){
+  if(bossVisible||!extensions.getState().watchSystemNotifications||!Notification.isSupported())return;
+  pendingMatchHits.push(post);
+  if(matchToastTimer)return;
+  matchToastTimer=setTimeout(()=>{
+    matchToastTimer=undefined;
+    const batch=pendingMatchHits.splice(0);
+    if(!batch.length||bossVisible||!extensions.getState().watchSystemNotifications)return;
+    const first=batch[0];
+    const title=batch.length===1?'SeekDesk · 关键词提醒':`SeekDesk · 发现 ${batch.length} 条关键词匹配`;
+    const body=batch.length===1?first.title:`${first.title} 等 ${batch.length} 篇新帖`;
+    const notification=new Notification({title,body,icon:resolveBrandIconPath(features.appearance.brand),silent:false});
+    activeNotifications.add(notification);
+    const release=()=>{activeNotifications.delete(notification);};
+    notification.once('close',release);
+    notification.once('click',()=>{
+      release();
+      if(bossVisible)try{toggleBoss();}catch{}
+      desktopWindow?.show();
+      if(mainWindow&&!mainWindow.isDestroyed())mainWindow.webContents.send('app:open-post',first);
+    });
+    notification.show();
+  },400);
+}
 async function rssPosts(): Promise<Post[]> {
   if (rssCache && Date.now() - rssCache.time < 15000) return rssCache.posts;
   if (rssPending) return rssPending;
@@ -793,6 +885,7 @@ function registerIPC() {
   });
   handle('app:settings', async (value: unknown) => {
     const {settings:next,previous}=await store.commitSettings(value);
+    if(previous.theme!==next.theme)applyNativeTheme();
     const scriptChanged=previous.nodeSeekPro!==next.nodeSeekPro;
     if(officialView) {
       officialView.webContents.setZoomFactor(next.uiFontSize/16);
@@ -806,28 +899,46 @@ function registerIPC() {
     return next;
   });
   handle('app:workspace',(value:unknown)=>store.commitWorkspace(value));
+  handle('app:window-maximized',()=>Boolean(mainWindow&&!mainWindow.isDestroyed()&&mainWindow.isMaximized()));
   ipcMain.on('app:window',(event,action) => {try{assertLocal(event); if (action==='close') mainWindow?.close(); else if(action==='minimize') mainWindow?.minimize(); else if(action==='maximize' && mainWindow && !mainWindow.isDestroyed()) {if(mainWindow.isMaximized()) mainWindow.unmaximize(); else mainWindow.maximize();}}catch{}});
 }
 function createMain() {
   let captureStarted=false;
-  mainWindow = new BrowserWindow({...desktopWindow.createOptions(),show:false,frame:false,backgroundColor:'#f6f7f9',title:'SeekDesk Windows',icon:path.join(__dirname,'../../build/icon.ico'),webPreferences:{preload:path.join(__dirname,'preload.js'),sandbox:true,contextIsolation:true,nodeIntegration:false,webSecurity:true,...(captureMode?{backgroundThrottling:false}:{})},...(captureMode?{focusable:false}:{})});
+  const initialIcon=resolveBrandIconPath(features.appearance.brand);
+  mainWindow = new BrowserWindow({...desktopWindow.createOptions(),show:false,frame:false,backgroundColor:windowBackgroundColor(),title:'SeekDesk Windows',icon:initialIcon,webPreferences:{preload:path.join(__dirname,'preload.js'),sandbox:true,contextIsolation:true,nodeIntegration:false,webSecurity:true,spellcheck:false,...(captureMode?{backgroundThrottling:false}:{})},...(captureMode?{focusable:false}:{})});
   desktopWindow.attach(mainWindow);
   mainWindow.setMenuBarVisibility(false);
   applyBrandIcon();
+  attachContextMenu(mainWindow.webContents,false);
+  const emitMaximized=()=>{if(mainWindow&&!mainWindow.isDestroyed())mainWindow.webContents.send('app:window-maximized',mainWindow.isMaximized());};
+  mainWindow.on('maximize',emitMaximized);
+  mainWindow.on('unmaximize',emitMaximized);
+  mainWindow.on('app-command',(_event,command)=>{
+    if(command==='browser-backward'){
+      const activeView=officialState.visible?(officialState.purpose==='calculator'?calculatorView:officialView):null;
+      if(activeView&&!activeView.webContents.isDestroyed()&&activeView.webContents.navigationHistory.canGoBack()){activeView.webContents.navigationHistory.goBack();return;}
+      if(mainWindow&&!mainWindow.isDestroyed())mainWindow.webContents.send('app:navigate-back');
+    }else if(command==='browser-forward'){
+      const activeView=officialState.visible?(officialState.purpose==='calculator'?calculatorView:officialView):null;
+      if(activeView&&!activeView.webContents.isDestroyed()&&activeView.webContents.navigationHistory.canGoForward())activeView.webContents.navigationHistory.goForward();
+    }
+  });
   mainWindow.webContents.setWindowOpenHandler(() => ({action:'deny'}));
   mainWindow.webContents.on('will-navigate',(event,url) => {if(url !== rendererURL) event.preventDefault();});
   mainWindow.webContents.on('will-redirect',event => event.preventDefault());
   mainWindow.webContents.on('did-start-loading',closeOfficial);
-  mainWindow.on('ready-to-show',() => {desktopWindow.restore();const window=mainWindow;if(!window)return;if(!captureMode){window.show();return;}if(captureStarted)return;captureStarted=true;window.setFocusable(false);window.showInactive();void captureModeImage(window.webContents,captureMode).then(()=>app.exit(0),()=>{console.error('截图未能完成，请确认本地构建后重试');app.exit(1);});});
+  mainWindow.on('ready-to-show',() => {desktopWindow.restore();const window=mainWindow;if(!window)return;emitMaximized();if(!captureMode){window.show();return;}if(captureStarted)return;captureStarted=true;window.setFocusable(false);window.showInactive();void captureModeImage(window.webContents,captureMode).then(()=>app.exit(0),()=>{console.error('截图未能完成，请确认本地构建后重试');app.exit(1);});});
   mainWindow.on('close',event=>{if(!event.defaultPrevented){destroyOfficial();destroyCalculator();}});
   mainWindow.on('closed',() => {mainWindow=null;app.quit();});
   void mainWindow.loadURL(rendererURL);
 }
+if(process.platform==='win32')app.setAppUserModelId('cc.seekdesk.windows');
 if (!testing && !app.requestSingleInstanceLock()) app.quit();
 else {
   app.on('second-instance',() => desktopWindow?.show());
   app.whenReady().then(async () => {
-    app.setAppUserModelId('cc.seekdesk.windows');
+    Menu.setApplicationMenu(null);
+    nativeTheme.on('updated',()=>{if(mainWindow&&!mainWindow.isDestroyed())mainWindow.setBackgroundColor(windowBackgroundColor());});
     try{const built=await fs.stat(rendererFile);buildNumber=built.mtime.toISOString().replace(/[-:TZ.]/g,'').slice(0,14);}catch{}
     forumSession = session.fromPartition('persist:nodeseek');
     calculatorSession = session.fromPartition('persist:calculator');
@@ -843,15 +954,16 @@ else {
     }
     store = new Store(app.getPath('userData'));
     await store.load();
+    applyNativeTheme();
     features=new ParityStore(app.getPath('userData'));
     const imageSession=session.fromPartition('public-media');imageSession.setPermissionRequestHandler((_contents,_permission,callback)=>callback(false));imageSession.setPermissionCheckHandler(()=>false);imageSession.on('will-download',event=>event.preventDefault());
     const extensionsSession=session.fromPartition('public-extensions');extensionsSession.setPermissionRequestHandler((_contents,_permission,callback)=>callback(false));extensionsSession.setPermissionCheckHandler(()=>false);extensionsSession.on('will-download',event=>event.preventDefault());
-    media=new MediaService(app.getPath('userData'),()=>mainWindow,{fetchImage:anonymousImageFetch(imageSession)});
+    media=new MediaService(app.getPath('userData'),()=>mainWindow,{fetchImage:anonymousImageFetch(imageSession),uploadFetch:(input,init)=>imageSession.fetch(String(input),init),isProxyActive:async url=>{const resolved=await imageSession.resolveProxy(url);return Boolean(resolved&&resolved.trim().toUpperCase()!=='DIRECT');}});
     readingLibrary=new ReadingLibraryStore(app.getPath('userData'));
     await Promise.all([features.load(),features.loadReceipts(),media.load(),readingLibrary.load()]);
-    desktopWindow=await DesktopWindowController.load({directory:app.getPath('userData'),app,screen,dialog,createTray:icon=>new Tray(icon),createMenu:template=>Menu.buildFromTemplate(template),trayIcon:path.join(__dirname,'../../build/icon.ico'),onFinalQuit:()=>prepareRendererSave('quit')});
+    desktopWindow=await DesktopWindowController.load({directory:app.getPath('userData'),app,screen,dialog,createTray:icon=>new Tray(icon),createMenu:template=>Menu.buildFromTemplate(template),trayIcon:resolveBrandIconPath(features.appearance.brand),onFinalQuit:()=>prepareRendererSave('quit')});
     const installed=app.isPackaged&&process.platform==='win32'&&!process.env.PORTABLE_EXECUTABLE_DIR&&await fs.stat(path.join(path.dirname(process.execPath),'Uninstall SeekDesk Windows.exe')).then(value=>value.isFile()).catch(()=>false);
-    updater=new UpdaterService({currentVersion:app.getVersion(),isPackaged:app.isPackaged,isInstalled:installed,userDataDirectory:app.getPath('userData'),automaticChecks:desktopWindow.getPreferences().automaticUpdates!==false,beforeInstall:()=>prepareRendererSave('update'),onChange:state=>{if(mainWindow&&!mainWindow.isDestroyed())mainWindow.webContents.send('app:update-change',state);}});
+    updater=new UpdaterService({currentVersion:app.getVersion(),isPackaged:app.isPackaged,isInstalled:installed,userDataDirectory:app.getPath('userData'),automaticChecks:desktopWindow.getPreferences().automaticUpdates!==false,fetchRelease:(url,signal)=>extensionsSession.fetch(url,{signal,redirect:'error',credentials:'omit',headers:{Accept:'application/vnd.github+json','X-GitHub-Api-Version':'2022-11-28','User-Agent':'SeekDesk-Windows-Updater'}}),beforeInstall:()=>prepareRendererSave('update'),onChange:state=>{if(mainWindow&&!mainWindow.isDestroyed()){mainWindow.webContents.send('app:update-change',state);if(state.status==='downloading')mainWindow.setProgressBar(Math.max(0.01,Math.min(1,(state.progress?.percent??0)/100)));else if(state.status==='installing')mainWindow.setProgressBar(2);else mainWindow.setProgressBar(-1);}}});
     extensions=new ExtensionsService(features.extensions,{
       getAccount:()=>account,
       fetchPublic:(input,init)=>extensionsSession.fetch(String(input),{...init,credentials:'omit',redirect:'error'}),
@@ -859,9 +971,9 @@ else {
       performAttendance:async(mode)=>{const result=await writeForum({kind:'attendance',mode},true);return result.attendance||{kind:'failed',message:result.message};},
       onChange:(state,persisted)=>{features.extensions=state;if(!persisted)void features.save().catch(error=>console.error('保存扩展设置失败',error));if(mainWindow&&!mainWindow.isDestroyed())mainWindow.webContents.send('extensions:change',state);},
       onBossKey:configureBoss,
-      onMatch:hit=>{if(!extensions.getState().watchSystemNotifications||!Notification.isSupported())return;const notification=new Notification({title:'SeekDesk · 关键词提醒',body:hit.post.title,silent:false});notification.on('click',()=>{desktopWindow?.show();if(mainWindow&&!mainWindow.isDestroyed())mainWindow.webContents.send('app:open-post',hit.post);});notification.show();}
+      onMatch:hit=>queueMatchNotification(hit.post)
     });
-    userscriptHost=new UserscriptHost({storageDirectory:path.join(app.getPath('userData'),'userscripts'),storageProtection:safeStorage,onManageCredentials:()=>{closeOfficial();if(mainWindow&&!mainWindow.isDestroyed())mainWindow.webContents.send('script:credentials-open');},onState:state=>{if(mainWindow&&!mainWindow.isDestroyed())mainWindow.webContents.send('script:state-change',state);},getOfficialContents:()=>officialState.purpose==='calculator'?null:officialView?.webContents ?? null,isEnabled:()=>store.settings.nodeSeekPro&&officialState.purpose!=='calculator',onOpen:async(url:string)=>{if(isOfficialUrl(url))await openOfficial(url);else await shell.openExternal(safeHttp(url));}});
+    userscriptHost=new UserscriptHost({storageDirectory:path.join(app.getPath('userData'),'userscripts'),storageProtection:safeStorage,fetchRemote:(input,init)=>extensionsSession.fetch(String(input),init),onManageCredentials:()=>{closeOfficial();if(mainWindow&&!mainWindow.isDestroyed())mainWindow.webContents.send('script:credentials-open');},onState:state=>{if(mainWindow&&!mainWindow.isDestroyed())mainWindow.webContents.send('script:state-change',state);},getOfficialContents:()=>officialState.purpose==='calculator'?null:officialView?.webContents ?? null,isEnabled:()=>store.settings.nodeSeekPro&&officialState.purpose!=='calculator',onOpen:async(url:string)=>{if(isOfficialUrl(url))await openOfficial(url);else await shell.openExternal(safeHttp(url));}});
     await userscriptHost.load();
     userscriptHost.registerIPC(ipcMain);
     registerIPC();

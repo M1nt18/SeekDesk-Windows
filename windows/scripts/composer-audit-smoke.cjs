@@ -131,7 +131,7 @@ async function loadApp(){
   let sent=0;
   function Composer(){const [value,setValue]=React.useState('text');return React.createElement(MarkdownComposer,{value,onChange:setValue,onSubmit:()=>sent++,sendShortcut:'button-only'});}
   await render(React.createElement(Composer));let editor=document.querySelector('textarea');editor.setSelectionRange(0,4);await key(editor,'b',{ctrlKey:true});assert.equal(editor.value,'**text**');
-  await key(editor,'Enter',{ctrlKey:true});assert.equal(sent,0);await click('[aria-label="清空内容"]');assert.equal(editor.value,'');await click('[aria-label="撤销"]');assert.equal(editor.value,'**text**');
+  await key(editor,'Enter',{ctrlKey:true});assert.equal(sent,0);await click('[aria-label="清空内容"]');await click(button('确认清空'));assert.equal(editor.value,'');await click('[aria-label="撤销"]');assert.equal(editor.value,'**text**');
  });
  await check('Image uploads block sends and retain the inserted image and chosen width',async()=>{
   const transfer=deferred();let submitted=0;

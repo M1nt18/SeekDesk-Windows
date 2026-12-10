@@ -1,6 +1,7 @@
 import fs from 'node:fs/promises';
 import path from 'node:path';
 import type {BrowserWindowConstructorOptions, MenuItemConstructorOptions, MessageBoxOptions, NativeImage, Rectangle} from 'electron';
+import {atomicWriteFile} from './atomic-write';
 
 export type CloseBehavior = 'ask' | 'tray' | 'quit';
 export interface DesktopWindowPreferences {closeBehavior: CloseBehavior;automaticUpdates?:boolean}
@@ -24,9 +25,12 @@ interface WindowPort {
   show(): void;
   hide(): void;
   focus(): void;
+  moveTop?(): void;
+  isVisible?(): boolean;
 }
 interface TrayPort {
-  on(event: 'click', listener: () => void): unknown;
+  on(event: 'click' | 'double-click', listener: () => void): unknown;
+  setImage?(icon: string | NativeImage): void;
   setToolTip(text: string): void;
   setContextMenu(menu: any): void;
   destroy(): void;
@@ -96,6 +100,8 @@ export class DesktopWindowController {
   private closePreferenceVersion=0;
   private window?: WindowPort;
   private tray?: TrayPort;
+  private trayIcon: string | NativeImage;
+  private trayToolTip = 'SeekDesk Windows';
   private timer?: ReturnType<typeof setTimeout>;
   private writes: Promise<void> = Promise.resolve();
   private pendingDialog = false;
@@ -132,6 +138,7 @@ export class DesktopWindowController {
 
   constructor(private readonly options: DesktopWindowOptions) {
     this.filename = path.join(options.directory,'desktop-window.json');
+    this.trayIcon = options.trayIcon;
     options.app.on('before-quit',this.beforeQuit);
   }
 
@@ -193,7 +200,22 @@ export class DesktopWindowController {
     if (!window || window.isDestroyed()) return;
     if (window.isMinimized()) window.restore();
     window.show();
+    window.moveTop?.();
     window.focus();
+  }
+
+  setTrayIcon(icon: string | NativeImage): void {
+    this.trayIcon = icon;
+    if (this.tray?.setImage) {
+      try {this.tray.setImage(icon);} catch (error) {this.report(error);}
+    }
+  }
+
+  setTrayToolTip(text: string): void {
+    this.trayToolTip = text || 'SeekDesk Windows';
+    if (this.tray) {
+      try {this.tray.setToolTip(this.trayToolTip);} catch (error) {this.report(error);}
+    }
   }
 
   /** Explicit exits can use quit(); allowQuit() is available for a synchronous shutdown path. */
@@ -223,9 +245,7 @@ export class DesktopWindowController {
     this.capture();
     const snapshot = JSON.stringify({version:1,...this.state},null,2)+'\n';
     const write = this.writes.catch(() => {}).then(async () => {
-      await fs.mkdir(this.options.directory,{recursive:true});
-      await fs.writeFile(this.filename+'.tmp',snapshot,'utf8');
-      await fs.rename(this.filename+'.tmp',this.filename);
+      await atomicWriteFile(fs,this.filename,snapshot,'utf8');
     });
     this.writes = write;
     return write;
@@ -265,15 +285,16 @@ export class DesktopWindowController {
     void this.flush().catch(error => this.report(error));
     try {
       if (!this.tray) {
-        const tray = this.options.createTray(this.options.trayIcon);
+        const tray = this.options.createTray(this.trayIcon);
         try {
-          tray.setToolTip('SeekDesk Windows');
+          tray.setToolTip(this.trayToolTip);
           tray.setContextMenu(this.options.createMenu([
             {label:'显示主窗口',click:() => this.show()},
             {type:'separator'},
             {label:'退出程序',click:() => {void this.quit();}}
           ]));
           tray.on('click',() => this.show());
+          tray.on('double-click',() => this.show());
           this.tray = tray;
         } catch (error) {tray.destroy();throw error;}
       }

@@ -2,6 +2,13 @@
 
 Windows 版本独立于原 macOS 应用。原版记录保留于 [CHANGELOG.macOS.md](CHANGELOG.macOS.md)。
 
+## 0.1.8 · 2026-12-10 Windows 桌面细节打磨、图标修复与包体瘦身
+
+- 修复右下角托盘与应用图标比例和灰边残留：重制严格 1:1 正方形多 DPI 图标（`16/20/24/32/40/48/64/128/256`）与 6 套品牌多帧 `.ico`/`.png`，切换品牌色同步更新窗口与托盘图标；启动页、总览页与关于页同步替换高清正方图标。
+- 安装包瘦身：将已由 Vite 打包的 `lucide-react`、`react`、`react-dom`、`dompurify` 移至 `devDependencies`，移除 `public/assets/` 中 4 张未引用大图并压缩超大图标资源。
+- 修复标题栏与暗色主题细节：修复关闭按钮（`×`）悬停不变红、最大化/还原按钮不切图标、非最大化无边框缺少外描边，以及图库/报告/图床弹窗遮挡顶部标题栏；主进程同步 `nativeTheme.themeSource` 与暗色初始背景消除启动闪白；修复暗色下拉项、官方页底色、未定义 CSS 变量及暗色主按钮对比度；全局统一细滚动条并优化 Windows 字体栈与等宽中文回退。
+- 补齐 Windows 键鼠与系统集成：移除默认 Electron 英文菜单并为主窗口输入/选区及内嵌网页补充中文右键菜单；用内嵌确认条替代 `window.confirm()` / `window.prompt()`；支持中键关标签、标签栏滚轮横滑、鼠标侧键返回、`F5`/`Ctrl+F`/`Ctrl+F4`/`Ctrl+PageUp/PageDown` 与内嵌网页快捷键；图床/脚本/更新请求改走 Electron 系统代理并兼容 TUN Fake-IP 图片域名；优化关键词通知聚合、老板键静默、任务栏更新进度条及 NTFS 原子写盘重试；详见 [版本说明](windows/docs/releases/v0.1.8.md)。
+
 ## 0.1.7 · 2026-12-08 页面、个人信息与私信加载提速
 
 - `profileWindow` 引入读写锁并发复用：`notifications`、`conversation`、`introduction`、`space`、`directory`、`publication-dates`、`search-users` 与作者资料复用已验证的同源上下文并发执行，不再每次重载首页 HTML/CSS 或被后台作者资料队列堵死；账号身份确认（`checkAccount`/`account`）继续保持独占新鲜重载，完成后即刻降级放行并发查询。

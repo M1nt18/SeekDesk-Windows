@@ -21,9 +21,10 @@ export const PostRow = memo(function PostRow({post,index,selected,keyboardSelect
   return <button data-testid="post-row" data-post-id={post.id} aria-current={selected?'page':undefined} className={`post-row${blocked?' is-blocked':''}${selected?' selected':''}${keyboardSelected?' keyboard-selected':''}`}
     onFocus={()=>onSelect(index)}
     onContextMenu={event=>{event.preventDefault();const rect=event.currentTarget.getBoundingClientRect();onContextMenu({post,x:Math.min(event.clientX||rect.left+20,window.innerWidth-230),y:Math.min(event.clientY||rect.bottom,window.innerHeight-190)});}}
+    onMouseDown={event=>{if(event.button===1)event.preventDefault();}}
     onClick={event=>{onSelect(index);onOpen(post,event.ctrlKey||event.metaKey);}}
     onAuxClick={event=>{if(event.button===1){event.preventDefault();onOpen(post,true);}}}
-    title={`${post.title}\nCtrl + 点击在后台打开`}>
+    title={`${post.title}\n中键或 Ctrl+点击在后台打开`}>
     <Avatar name={post.author} src={post.avatar||avatarURL(post.authorId)} large/>
     <span className="post-row-main">
       <h2>

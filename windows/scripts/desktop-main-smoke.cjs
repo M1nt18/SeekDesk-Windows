@@ -202,8 +202,9 @@ async function observations(filename) {
   const normal=(await windowState()).normalBounds;
   assert.ok(sameBounds(normal,geometry.target),JSON.stringify({normal,target:geometry.target}));
   await until(async()=>{try{const saved=await readState();return saved.bounds&&sameBounds(saved.bounds,normal)&&!saved.maximized;}catch{return false;}},'Move/resize debounce did not persist normal bounds');
-  await page.getByRole('button',{name:'最大化或还原',exact:true}).click();
+  await page.getByRole('button',{name:'最大化',exact:true}).click();
   await until(async()=>Boolean((await windowState()).maximized),'Window did not maximize');
+  await page.getByRole('button',{name:'向下还原',exact:true}).waitFor();
   await until(async()=>{const saved=await readState();return saved.maximized&&sameBounds(saved.bounds,normal);},'Maximized save did not retain normal bounds');
   check('Real resize/move debounce and maximize retain normal bounds',{normalBounds:normal,workArea:geometry.workArea});
 
@@ -220,8 +221,9 @@ async function observations(filename) {
   const restart=await windowState();assert.equal(restart.maximized,true);assert.ok(sameBounds(restart.normalBounds,normal));
   assert.equal(await dialogCount(),0);
   assert.deepEqual(await page.evaluate(()=>window.seekdesk.getDesktopPreferences()),{closeBehavior:'ask'});
-  await page.getByRole('button',{name:'最大化或还原',exact:true}).click();
+  await page.getByRole('button',{name:'向下还原',exact:true}).click();
   await until(async()=>!(await windowState()).maximized,'Restarted window did not unmaximize');
+  await page.getByRole('button',{name:'最大化',exact:true}).waitFor();
   assert.ok(sameBounds((await windowState()).normalBounds,normal));
   check('Restart restores maximized state and unmaximize returns to remembered dimensions');
 
