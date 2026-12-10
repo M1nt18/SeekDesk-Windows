@@ -900,6 +900,33 @@ function registerIPC() {
   });
   handle('app:workspace',(value:unknown)=>store.commitWorkspace(value));
   handle('app:window-maximized',()=>Boolean(mainWindow&&!mainWindow.isDestroyed()&&mainWindow.isMaximized()));
+  ipcMain.on('app:inbox-notify',(event,input)=>{
+    try{
+      assertLocal(event);
+      if(bossVisible||!input||typeof input!=='object')return;
+      const row=input as Record<string,unknown>;
+      const count=(value:unknown)=>typeof value==='number'&&Number.isSafeInteger(value)&&value>0?Math.min(999,value):0;
+      const messages=count(row.messages),mentions=count(row.mentions),replies=count(row.replies);
+      if(!messages&&!mentions&&!replies)return;
+      const unfocused=!mainWindow||mainWindow.isDestroyed()||!mainWindow.isVisible()||!mainWindow.isFocused();
+      if(!unfocused)return;
+      if(mainWindow&&!mainWindow.isDestroyed())mainWindow.flashFrame(true);
+      if(!Notification.isSupported())return;
+      const category:'messages'|'mentions'|'replies'=messages?'messages':replies?'replies':'mentions';
+      const parts=[messages?`${messages} 条新私信`:'',replies?`${replies} 条新回复`:'',mentions?`${mentions} 条 @提醒`:''].filter(Boolean);
+      const notification=new Notification({title:messages?'SeekDesk · 收到新私信':'SeekDesk · 收到新通知',body:`收到 ${parts.join('、')}，点击立即查看`,icon:resolveBrandIconPath(features.appearance.brand),silent:false});
+      activeNotifications.add(notification);
+      const release=()=>{activeNotifications.delete(notification);};
+      notification.once('close',release);
+      notification.once('click',()=>{
+        release();
+        if(bossVisible)try{toggleBoss();}catch{}
+        desktopWindow?.show();
+        if(mainWindow&&!mainWindow.isDestroyed()){mainWindow.flashFrame(false);mainWindow.webContents.send('app:open-inbox',category);}
+      });
+      notification.show();
+    }catch{}
+  });
   ipcMain.on('app:window',(event,action) => {try{assertLocal(event); if (action==='close') mainWindow?.close(); else if(action==='minimize') mainWindow?.minimize(); else if(action==='maximize' && mainWindow && !mainWindow.isDestroyed()) {if(mainWindow.isMaximized()) mainWindow.unmaximize(); else mainWindow.maximize();}}catch{}});
 }
 function createMain() {
@@ -913,6 +940,7 @@ function createMain() {
   const emitMaximized=()=>{if(mainWindow&&!mainWindow.isDestroyed())mainWindow.webContents.send('app:window-maximized',mainWindow.isMaximized());};
   mainWindow.on('maximize',emitMaximized);
   mainWindow.on('unmaximize',emitMaximized);
+  mainWindow.on('focus',()=>{if(mainWindow&&!mainWindow.isDestroyed())mainWindow.flashFrame(false);});
   mainWindow.on('app-command',(_event,command)=>{
     if(command==='browser-backward'){
       const activeView=officialState.visible?(officialState.purpose==='calculator'?calculatorView:officialView):null;

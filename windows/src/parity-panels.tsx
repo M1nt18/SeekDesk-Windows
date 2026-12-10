@@ -9,6 +9,7 @@ import { formatPublicationDate } from '../shared/publication-date';
 import './components/profile-space.css';
 import type {ConversationContact,ForumNotice,UnreadCounts} from '../shared/parity';
 import {inboxLinkedPost,preferredInboxCategory,type InboxCategory} from '../shared/notifications';
+import {nextConversationPollDelayMs} from '../shared/inbox-polling';
 import {mergeExtensionEdits} from '../shared/extension-edits';
 import {CheckCircle2,PauseCircle,ArrowDownCircle,CalendarCheck,Table2,Calculator,UserRoundMinus,Contact,Radio,ShieldHalf} from 'lucide-react';
 import './components/extension-center.css';
@@ -131,8 +132,8 @@ function TopicPublicationDate({value,loading}:{value?:string;loading:boolean}) {
 function MemberCard({user,onClick}:{user:MemberProfile;onClick:()=>void}) {return <button className="member-card" onClick={onClick}><Avatar name={user.name} src={user.avatar} id={user.id} large/><span><strong>{user.name}</strong><small>UID {user.id}{user.rank!==undefined&&` · Lv ${user.rank}`}</small>{user.bio&&<small>{user.bio}</small>}</span><ChevronRight size={17}/></button>;}
 
 const messageComposerSessions=new Map<string,symbol>();
-export function NotificationsPanel({account,onBack,onOpenPost,onMember,onLogin,onNotify,appearance,stickers,onUpload,onStickers,onMedia,onRead,initialPeer,unread}:{account:AccountState;onBack:()=>void;onOpenPost:OpenPost;onMember:(id:number)=>void;onLogin:()=>void;onNotify:Notify;appearance:ParitySettings;stickers:StickerItem[];onUpload:(file:File,width?:number)=>Promise<string>;onStickers:()=>void;onMedia:()=>void;onRead:()=>void;initialPeer?:{id:number;name:string};unread?:UnreadCounts}) {
-  const [category,setCategory]=useState<InboxCategory>(initialPeer?'messages':preferredInboxCategory(unread)),[peer,setPeer]=useState(initialPeer),[content,setContent]=useState(''),[busy,setBusy]=useState(false),[switchBusy,setSwitchBusy]=useState(false),[revision,setRevision]=useState(0),[messageWidths,setMessageWidths]=useState<Record<string,number>>({}),[markdown,setMarkdown]=useState(true);
+export function NotificationsPanel({account,onBack,onOpenPost,onMember,onLogin,onNotify,appearance,stickers,onUpload,onStickers,onMedia,onRead,initialPeer,initialCategory,unread}:{account:AccountState;onBack:()=>void;onOpenPost:OpenPost;onMember:(id:number)=>void;onLogin:()=>void;onNotify:Notify;appearance:ParitySettings;stickers:StickerItem[];onUpload:(file:File,width?:number)=>Promise<string>;onStickers:()=>void;onMedia:()=>void;onRead:()=>void;initialPeer?:{id:number;name:string};initialCategory?:InboxCategory;unread?:UnreadCounts}) {
+  const [category,setCategory]=useState<InboxCategory>(initialPeer?'messages':initialCategory||preferredInboxCategory(unread)),[peer,setPeer]=useState(initialPeer),[content,setContent]=useState(''),[busy,setBusy]=useState(false),[switchBusy,setSwitchBusy]=useState(false),[revision,setRevision]=useState(0),[messageWidths,setMessageWidths]=useState<Record<string,number>>({}),[markdown,setMarkdown]=useState(true);
   const [openPeer,setOpenPeer]=useState(false),[peerInput,setPeerInput]=useState(''),[peerError,setPeerError]=useState(''),[contacts,setContacts]=useState<ConversationContact[]>([]),[selectedNotice,setSelectedNotice]=useState<ForumNotice|null>(null),[readIds,setReadIds]=useState<string[]>([]),[readFlash,setReadFlash]=useState<string[]>([]),[markBusy,setMarkBusy]=useState<string[]>([]),[markErrors,setMarkErrors]=useState<Record<string,string>>({});
   const [messageDraftLoading,setMessageDraftLoading]=useState(false),[messageDraftError,setMessageDraftError]=useState(''),[messageDraftRetry,setMessageDraftRetry]=useState(0);
   const draftLoaded=useRef(''),messageEdited=useRef(0),messageSubmission=useRef(0),conversationScroll=useRef<HTMLDivElement>(null),sending=useRef(false),switching=useRef(false),marking=useRef(new Set<string>()),selectionMade=useRef(Boolean(initialPeer)),ownerRef=useRef(account.id),scope=useRef(''),route=useRef(''),routeRevision=useRef(0),mounted=useRef(true);
@@ -150,10 +151,56 @@ export function NotificationsPanel({account,onBack,onOpenPost,onMember,onLogin,o
   const conversation=useForumQuery({kind:'conversation',memberId:peer?.id||0},revision+(account.id||0)*100000,account.status==='signed-in'&&Boolean(peer),String(account.id||0)+':'+(peer?.id||0));
   const recentSnapshot=useRef<{owner?:number;rows:NonNullable<ForumQueryResult['conversations']>}>({rows:[]});
   const flashTimers=useRef(new Map<string,ReturnType<typeof setTimeout>>());
-  const initialRoute=useRef(initialPeer?.id);
+  const initialRoute=useRef(initialPeer?.id),previousUnread=useRef<{owner?:number;counts?:UnreadCounts}>({}),lastFocusSync=useRef(0),lastScrolledPeer=useRef<string>(''),lastMessageSignature=useRef<string>('');
+  const queryReloadRef=useRef(query.reload);queryReloadRef.current=query.reload;
+  const conversationReloadRef=useRef(conversation.reload);conversationReloadRef.current=conversation.reload;
+  const conversationErrorRef=useRef(conversation.error);conversationErrorRef.current=conversation.error;
   if(query.data?.conversations)recentSnapshot.current={owner:account.id,rows:query.data.conversations};
   useEffect(()=>{mounted.current=true;return()=>{mounted.current=false;for(const timer of flashTimers.current.values())clearTimeout(timer);flashTimers.current.clear();};},[]);
+  useEffect(()=>{if(initialCategory&&!initialPeer){selectionMade.current=true;setCategory(initialCategory);if(initialCategory!=='messages')setPeer(undefined);setSelectedNotice(null);}},[initialCategory,initialPeer]);
   useEffect(()=>{if(initialRoute.current===initialPeer?.id)return;void leaveConversation(()=>{initialRoute.current=initialPeer?.id;setPeer(initialPeer);setSelectedNotice(null);if(initialPeer){selectionMade.current=true;setCategory('messages');}});},[initialPeer?.id,busy,uploads,switchBusy]);
+  useEffect(()=>{
+    if(account.status!=='signed-in'||!unread){previousUnread.current={};return;}
+    const previous=previousUnread.current.owner===account.id?previousUnread.current.counts:undefined;
+    previousUnread.current={owner:account.id,counts:unread};
+    if(!previous)return;
+    if(unread[category]>previous[category]){
+      queryReloadRef.current();
+      if(category==='messages'&&peer&&!sending.current&&!switching.current)conversationReloadRef.current();
+    }
+  },[account.id,account.status,category,peer?.id,unread?.mentions,unread?.replies,unread?.messages]);
+  useEffect(()=>{
+    if(!appearance.notificationPolling||account.status!=='signed-in')return;
+    let active=true,failures=0,timer:ReturnType<typeof setTimeout>|undefined;
+    const schedule=()=>{
+      clearTimeout(timer);
+      if(!active||category!=='messages'||!peer)return;
+      const delay=nextConversationPollDelayMs({focused:document.hasFocus(),visible:document.visibilityState==='visible',failures});
+      if(delay===null)return;
+      timer=setTimeout(()=>{
+        if(!active)return;
+        if(!sending.current&&!switching.current){
+          failures=conversationErrorRef.current?Math.min(failures+1,4):0;
+          conversationReloadRef.current();
+        }
+        schedule();
+      },delay);
+    };
+    const onResume=()=>{
+      if(!active)return;
+      if(document.visibilityState==='visible'&&document.hasFocus()&&Date.now()-lastFocusSync.current>=3000){
+        lastFocusSync.current=Date.now();
+        queryReloadRef.current();
+        if(category==='messages'&&peer&&!sending.current&&!switching.current)conversationReloadRef.current();
+      }
+      schedule();
+    };
+    schedule();
+    window.addEventListener('focus',onResume);
+    window.addEventListener('blur',schedule);
+    document.addEventListener('visibilitychange',onResume);
+    return()=>{active=false;clearTimeout(timer);window.removeEventListener('focus',onResume);window.removeEventListener('blur',schedule);document.removeEventListener('visibilitychange',onResume);};
+  },[appearance.notificationPolling,account.status,account.id,category,peer?.id]);
   useEffect(()=>{if(query.data?.conversations)setReadIds(values=>values.some(value=>value.startsWith('messages:'))?values.filter(value=>!value.startsWith('messages:')):values);},[query.data?.conversations]);
   useEffect(()=>{if(!selectionMade.current&&unread)setCategory(preferredInboxCategory(unread));},[unread?.mentions,unread?.replies,unread?.messages]);
   useEffect(()=>{let live=true;setContacts([]);setReadIds([]);setReadFlash([]);setMarkBusy([]);setMarkErrors({});marking.current.clear();for(const timer of flashTimers.current.values())clearTimeout(timer);flashTimers.current.clear();if(account.id)void window.seekdesk.readConversationContacts(account.id).then(rows=>{if(live)setContacts(rows);}).catch(()=>{});return()=>{live=false;};},[account.id]);
@@ -209,7 +256,23 @@ export function NotificationsPanel({account,onBack,onOpenPost,onMember,onLogin,o
     if(!peer||!conversation.data?.messages||!query.data?.conversations?.some(item=>item.id===peer.id&&item.unread))return;
     if(!readIds.includes('messages:'+peer.id))void mark('messages',peer.id);
   },[account.id,peer?.id,conversation.data,query.data]);
-  useEffect(()=>{if(!peer||!conversation.data?.messages)return;const frame=requestAnimationFrame(()=>{const node=conversationScroll.current;if(node)node.scrollTop=node.scrollHeight;});return()=>cancelAnimationFrame(frame);},[peer?.id,conversation.data?.messages]);
+  useEffect(()=>{
+    if(!peer||!conversation.data?.messages)return;
+    const messages=conversation.data.messages,last=messages[messages.length-1];
+    const peerKey=String(account.id||0)+':'+peer.id,signature=peerKey+':'+messages.length+':'+(last?.id||'');
+    const switched=lastScrolledPeer.current!==peerKey;
+    const changed=lastMessageSignature.current!==signature;
+    if(!switched&&!changed)return;
+    const shouldRefreshList=!switched&&changed&&messages.length>0;
+    lastScrolledPeer.current=peerKey;
+    lastMessageSignature.current=signature;
+    if(shouldRefreshList)queryReloadRef.current();
+    const node=conversationScroll.current;
+    const nearBottom=!node||node.scrollHeight-node.scrollTop-node.clientHeight<=140;
+    if(!switched&&!nearBottom&&!last?.mine)return;
+    const frame=requestAnimationFrame(()=>{const el=conversationScroll.current;if(el)el.scrollTop=el.scrollHeight;});
+    return()=>cancelAnimationFrame(frame);
+  },[account.id,peer?.id,conversation.data?.messages]);
   const leaveConversation=async(next:()=>void)=>{
     if(sending.current||switching.current||getComposerUploadCount()>0)return;
     if(!peer||!account.id){next();return;}
@@ -273,8 +336,8 @@ export function NotificationsPanel({account,onBack,onOpenPost,onMember,onLogin,o
   return <section className="full-page notifications-page" inert={switchBusy||undefined}><PageHeading title="通知与私信" onBack={()=>void leaveConversation(onBack)}><button className="secondary-button" disabled={bulkBusy||markBusy.length>0} onClick={()=>void markAll()}><Check size={17}/>{bulkBusy?'正在标记…':'全部已读'}</button><button className="secondary-button" onClick={()=>{setPeerInput('');setPeerError('');setOpenPeer(true);}}><Plus size={17}/>新建私信</button><IconButton label="刷新通知" disabled={busy||uploads||switchBusy} onClick={()=>{setReadIds([]);query.reload();onRead();if(peer)conversation.reload();}}><RefreshCw size={18}/></IconButton></PageHeading>
     <div className="section-tabs">{([['mentions','@我'],['replies','回复'],['messages','私信']] as const).map(([id,label])=><button key={id} className={category===id?'selected':''} disabled={busy||uploads||switchBusy} onClick={()=>void leaveConversation(()=>{selectionMade.current=true;setCategory(id);setPeer(undefined);setSelectedNotice(null);})}>{label}{Boolean(unread?.[id])&&<span className="inbox-tab-count">{unread![id]}</span>}</button>)}</div>
     <div className={'inbox-master-detail'+(category==='messages'?' inbox-conversations':'')}>
-      <div className="page-scroll notification-list" aria-label={category==='messages'?'私信联系人':'通知列表'}>{category==='messages'&&lookup}{query.loading&&!query.data&&(category!=='messages'||!recent.length)?<Loading/>:query.error?<ErrorState error={query.error} onRetry={query.reload}/>:category==='messages'?<>{recent.length>0&&<><h3 className="conversation-group-label">最近对话</h3>{recent.map(conversationRow)}</>}{older.length>0&&<><h3 className="conversation-group-label">较早的对话</h3>{older.map(conversationRow)}</>}{!recent.length&&!older.length&&<Empty>暂无私信</Empty>}</>:<>{query.data?.notices?.map(notice=><div className={'notification-row'+(unreadNotice(notice)?' unread':'')+(selectedNotice?.id===notice.id?' selected':'')} key={notice.id}><button onClick={()=>notice.authorId&&onMember(notice.authorId)}><Avatar name={notice.author} id={notice.authorId}/></button><button className="notice-content" onClick={()=>{selectionMade.current=true;setSelectedNotice(notice);if(unreadNotice(notice))void mark(category,Number(notice.id));}}><strong>{notice.author}</strong><p>{notice.title}</p><small>{dateLabel(notice.date)} · #{notice.floor}</small></button>{readSlot(category,Number(notice.id),notice.title,Boolean(unreadNotice(notice)))}{markErrors[category+':'+notice.id]&&<small className="inbox-read-error" role="alert">{markErrors[category+':'+notice.id]}</small>}</div>)}{!query.data?.notices?.length&&<Empty>暂无{category==='mentions'?'提及':'回复'}通知</Empty>}</>}</div>
-      {category==='messages'?<div className="inbox-conversation-detail" aria-label="私信详情">{peer?<><header className="conversation-heading"><Avatar name={peer.name} id={peer.id}/><strong>{peer.name}</strong><button className="text-button" onClick={()=>onMember(peer.id)}>查看资料</button></header>{conversation.loading?<Loading label="正在读取对话…"/>:conversation.error?<ErrorState error={conversation.error} onRetry={conversation.reload}/>:<><div ref={conversationScroll} className="conversation-scroll">{conversation.data?.messages?.length?conversation.data.messages.map(message=><article className={'private-message'+(message.mine?' mine':'')} key={message.id}><div className="private-message-meta">{message.mine?'我':message.peerName||peer.name} · {dateLabel(message.date,true)}</div><DirectMessageBody message={message} onNavigate={url=>{const post=inboxLinkedPost(url);if(post)onOpenPost(post,false,true);else void window.seekdesk.openExternal(url);}}/></article>):<Empty>暂无私信，发送第一条消息吧。</Empty>}</div>{compose}</>}</>:<Empty>选择一段私信</Empty>}</div>:<div className="notification-detail-scroll">{selectedNotice?<NotificationPreview key={account.id+':'+category+':'+selectedNotice.id} notice={selectedNotice} category={category} revision={revision} onOpenPost={onOpenPost} onMember={onMember}/>:<Empty>选择一条通知查看回复正文</Empty>}</div>}
+      <div className="page-scroll notification-list" aria-label={category==='messages'?'私信联系人':'通知列表'}>{category==='messages'&&lookup}{query.loading&&!query.data&&(category!=='messages'||!recent.length)?<Loading/>:query.error&&!query.data&&(category!=='messages'||!recent.length)?<ErrorState error={query.error} onRetry={query.reload}/>:category==='messages'?<>{recent.length>0&&<><h3 className="conversation-group-label">最近对话</h3>{recent.map(conversationRow)}</>}{older.length>0&&<><h3 className="conversation-group-label">较早的对话</h3>{older.map(conversationRow)}</>}{!recent.length&&!older.length&&<Empty>暂无私信</Empty>}</>:<>{query.data?.notices?.map(notice=><div className={'notification-row'+(unreadNotice(notice)?' unread':'')+(selectedNotice?.id===notice.id?' selected':'')} key={notice.id}><button onClick={()=>notice.authorId&&onMember(notice.authorId)}><Avatar name={notice.author} id={notice.authorId}/></button><button className="notice-content" onClick={()=>{selectionMade.current=true;setSelectedNotice(notice);if(unreadNotice(notice))void mark(category,Number(notice.id));}}><strong>{notice.author}</strong><p>{notice.title}</p><small>{dateLabel(notice.date)} · #{notice.floor}</small></button>{readSlot(category,Number(notice.id),notice.title,Boolean(unreadNotice(notice)))}{markErrors[category+':'+notice.id]&&<small className="inbox-read-error" role="alert">{markErrors[category+':'+notice.id]}</small>}</div>)}{!query.data?.notices?.length&&<Empty>暂无{category==='mentions'?'提及':'回复'}通知</Empty>}</>}</div>
+      {category==='messages'?<div className="inbox-conversation-detail" aria-label="私信详情">{peer?<><header className="conversation-heading"><Avatar name={peer.name} id={peer.id}/><strong>{peer.name}</strong><button className="text-button" onClick={()=>onMember(peer.id)}>查看资料</button></header>{conversation.loading&&!conversation.data?<Loading label="正在读取对话…"/>:conversation.error&&!conversation.data?<ErrorState error={conversation.error} onRetry={conversation.reload}/>:<><div ref={conversationScroll} className="conversation-scroll">{conversation.data?.messages?.length?conversation.data.messages.map(message=><article className={'private-message'+(message.mine?' mine':'')} key={message.id}><div className="private-message-meta">{message.mine?'我':message.peerName||peer.name} · {dateLabel(message.date,true)}</div><DirectMessageBody message={message} onNavigate={url=>{const post=inboxLinkedPost(url);if(post)onOpenPost(post,false,true);else void window.seekdesk.openExternal(url);}}/></article>):<Empty>暂无私信，发送第一条消息吧。</Empty>}</div>{compose}</>}</>:<Empty>选择一段私信</Empty>}</div>:<div className="notification-detail-scroll">{selectedNotice?<NotificationPreview key={account.id+':'+category+':'+selectedNotice.id} notice={selectedNotice} category={category} revision={revision} onOpenPost={onOpenPost} onMember={onMember}/>:<Empty>选择一条通知查看回复正文</Empty>}</div>}
     </div>
     {openPeer&&<Modal title="打开私信会话" onClose={()=>setOpenPeer(false)}><form onSubmit={event=>{event.preventDefault();lookupPeer();}}><label className="field-label">UID 或个人主页链接<input autoFocus value={peerInput} onChange={event=>setPeerInput(event.target.value)} placeholder="12345 或 https://www.nodeseek.com/space/12345"/></label>{peerError&&<p className="danger-text" role="alert">{peerError}</p>}<div className="panel-actions"><button type="button" className="secondary-button" onClick={()=>setOpenPeer(false)}>取消</button><button className="primary-button" disabled={!peerInput.trim()} type="submit">打开会话</button></div></form></Modal>}
   </section>;

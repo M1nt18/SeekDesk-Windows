@@ -13,7 +13,7 @@ const introduction=(value:unknown):Introduction=>{if(!value||typeof value!=='obj
 export function validateQueryRequest(input:unknown):ForumQueryRequest{
   if(!input||typeof input!=='object')throw new Error('读取参数无效');const row=input as Record<string,unknown>;
   switch(row.kind){
-    case 'account':case 'attendance-status':case 'composer-options':case 'stickers':return {kind:row.kind};
+    case 'account':case 'unread':case 'attendance-status':case 'composer-options':case 'stickers':return {kind:row.kind};
     case 'introduction':
       if(row.includeReadme!==undefined&&typeof row.includeReadme!=='boolean')throw new Error('用户自述读取选项无效');
       return {kind:row.kind,...(row.memberId===undefined?{}:{memberId:positive(row.memberId)}),...(row.includeReadme===undefined?{}:{includeReadme:row.includeReadme})};
@@ -110,6 +110,11 @@ export function createQueryScript(input:unknown,expectedUid?:number):string{
   return `(async()=>{const request=${JSON.stringify(request)},owner=${JSON.stringify(owner)};${common}`+String.raw`
     if(request.kind==='stickers')return {stickers:STICKERS};
     if(request.kind==='attendance-status'){requireOwner();return {attendance:{kind:'ready',date:new Date(Date.now()+8*3600000).toISOString().slice(0,10),message:'尚未在本机确认今日签到'}};}
+    if(request.kind==='unread'){
+      requireOwner();const counts=await get('/api/notification/unread-count');
+      const count=key=>Math.min(99999,Math.max(0,Math.floor(Number(counts.unreadCount?.[key])||0)));
+      return {unread:{mentions:count('atMe'),replies:count('reply'),messages:count('message')}};
+    }
     if(request.kind==='account'){
       requireOwner();const [data,counts]=await Promise.all([get('/api/account/getInfo/'+owner),get('/api/notification/unread-count')]);
       if(Number(data.detail?.member_id)!==owner)throw new Error('站点返回的账号不一致');

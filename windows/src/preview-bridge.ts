@@ -108,6 +108,8 @@ export function installPreviewBridge() {
     getWindowMaximized: async () => false,
     onWindowMaximizedChange: noop,
     onNavigateBack: noop,
+    notifyInbox: () => {},
+    onOpenInbox: noop,
     onAccountChange: noop, onOfficialChange: noop, onExtensionsChange: noop, onBossKey: noop, onOpenPost: noop, onUpdateChange: noop, onBeforeUpdateInstall: noop,
   };
   window.seekdesk = api;

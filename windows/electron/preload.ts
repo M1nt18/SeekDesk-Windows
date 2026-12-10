@@ -97,6 +97,14 @@ const api: SeekDeskAPI = {
     ipcRenderer.on('app:navigate-back', handler);
     return () => ipcRenderer.removeListener('app:navigate-back', handler);
   },
+  notifyInbox: delta => ipcRenderer.send('app:inbox-notify', delta),
+  onOpenInbox: callback => {
+    const handler = (_event: Electron.IpcRendererEvent, category: unknown) => {
+      if (category === 'messages' || category === 'mentions' || category === 'replies') callback(category);
+    };
+    ipcRenderer.on('app:open-inbox', handler);
+    return () => ipcRenderer.removeListener('app:open-inbox', handler);
+  },
   onAccountChange: callback => {
     const handler = (_event: Electron.IpcRendererEvent, state: AccountState) => callback(state);
     ipcRenderer.on('forum:account-change', handler);

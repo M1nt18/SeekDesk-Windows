@@ -10,7 +10,7 @@ export interface Activity {id:string;title:string;url:string;date:string;html?:s
 export interface ComposerOptions {categories:{id:string;title:string}[];ranks:{value:number;title:string}[];defaultCategory?:string;canPost:boolean}
 export interface EditableSource {url:string;floor:string;content:string;title?:string;category?:string;rank?:number;mode:'edit-post'|'edit-comment';editable:boolean}
 export type ForumQueryRequest=
- |{kind:'account'}|{kind:'notifications';category:'mentions'|'replies'|'messages'}
+ |{kind:'account'}|{kind:'unread'}|{kind:'notifications';category:'mentions'|'replies'|'messages'}
  |{kind:'conversation';memberId:number}|{kind:'introduction';memberId?:number;includeReadme?:boolean}
  |{kind:'space';memberId:number;section:'topics'|'comments'|'followers'|'following';page?:number}
  |{kind:'publication-dates';postIds:number[]}
