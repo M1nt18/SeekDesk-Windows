@@ -23,7 +23,16 @@ export function useThreadProfiles(result:ThreadResult|undefined,enabled:boolean,
     const continuing=previous===result||Boolean(previous&&previous.id===result.id&&result.page>previous.page&&previous.comments.every(comment=>floors.has(comment.id)));
     previousResult.current=result;
     const queue=ids.filter(id=>forced.has(id)||!continuing||!known[id]);
-    let current=true,cursor=0;
+    let current=true,cursor=0,flushScheduled=false;
+    const pendingOutcomes=new Map<number,UserProfileOutcome>();
+    const flush=()=>{
+      flushScheduled=false;
+      if(!current||!pendingOutcomes.size)return;
+      const batch=new Map(pendingOutcomes);
+      pendingOutcomes.clear();
+      setSnapshots(previous=>({scope,values:{...(previous.scope===scope?previous.values:{}),...Object.fromEntries(batch)}}));
+      setLoading(previous=>{let changed=false;for(const id of batch.keys())if(previous.has(id)){changed=true;break;}if(!changed)return previous;const next=new Set(previous);for(const id of batch.keys())next.delete(id);return next;});
+    };
     setLoading(new Set(queue));
     const worker=async()=>{
       while(current&&cursor<queue.length){
@@ -35,12 +44,12 @@ export function useThreadProfiles(result:ThreadResult|undefined,enabled:boolean,
         if(outcome.memberId!==memberId)outcome={memberId,status:'failed',reason:'invalid-response'};
         const following=relationships.current.get(memberId);
         if(outcome.profile&&following!==undefined)outcome={...outcome,profile:{...outcome.profile,following}};
-        setSnapshots(previous=>({scope,values:{...(previous.scope===scope?previous.values:{}),[memberId]:outcome}}));
-        setLoading(previous=>{const next=new Set(previous);next.delete(memberId);return next;});
+        pendingOutcomes.set(memberId,outcome);
+        if(!flushScheduled){flushScheduled=true;queueMicrotask(flush);}
       }
     };
-    void Promise.all(Array.from({length:Math.min(3,queue.length)},()=>worker()));
-    return()=>{current=false;};
+    void Promise.all(Array.from({length:Math.min(3,queue.length)},()=>worker())).then(()=>{if(current)flush();});
+    return()=>{current=false;pendingOutcomes.clear();};
   },[result,enabled,scope,retryRevision]);
   const retry=(ids:number[])=>{retryMembers.current=new Set(ids);setRetryRevision(value=>value+1);};
   const updateFollowing=(memberId:number,value:boolean)=>{

@@ -1,3 +1,4 @@
+import { useEffect, useRef } from 'react';
 import { ArrowLeft, BookOpen, FileText, Globe2, List, PanelLeftClose, PanelLeftOpen, X } from 'lucide-react';
 import type { OfficialViewState, Post } from '../../shared/types';
 import { IconButton } from './shared-ui';
@@ -24,10 +25,17 @@ type TabBarProps = {
 };
 
 export function TabBar({tabs,activeId,fullPage,overviewOpen,effectiveListHidden,official,draggedTab,onOverview,onSelectOverview,onCloseOverview,onToggleList,onSelectTab,onCloseTab,onCloseAll,onReorder,onContextMenu,onOpenTabList}:TabBarProps) {
+  const tabsEl=useRef<HTMLDivElement>(null);
+  useEffect(()=>{
+    const node=tabsEl.current;if(!node)return;
+    const onWheel=(event:WheelEvent)=>{if(Math.abs(event.deltaY)>Math.abs(event.deltaX)&&node.scrollWidth>node.clientWidth){event.preventDefault();node.scrollLeft+=event.deltaY;}};
+    node.addEventListener('wheel',onWheel,{passive:false});
+    return()=>node.removeEventListener('wheel',onWheel);
+  },[]);
   return <div className="tab-bar">
     <button className="tab-utility" aria-label="返回总览" onClick={onOverview}><ArrowLeft size={16}/><span>返回总览</span></button>
     <button className="tab-utility list-toggle" aria-label={effectiveListHidden?'展开列表':'收起列表'} aria-expanded={!effectiveListHidden} onClick={onToggleList}>{effectiveListHidden?<PanelLeftOpen size={17}/>:<PanelLeftClose size={17}/>}<span>{effectiveListHidden?'展开列表':'收起列表'}</span></button>
-    <div className="tabs" role="tablist" aria-label="已打开的帖子" onWheel={event=>{if(Math.abs(event.deltaY)>Math.abs(event.deltaX)&&event.currentTarget.scrollWidth>event.currentTarget.clientWidth){event.preventDefault();event.currentTarget.scrollLeft+=event.deltaY;}}}>
+    <div ref={tabsEl} className="tabs" role="tablist" aria-label="已打开的帖子">
       {overviewOpen&&<div className={`overview-tab-wrap${!activeId&&!fullPage?' current':''}`} onMouseDown={event=>{if(event.button===1)event.preventDefault();}} onAuxClick={event=>{if(event.button===1){event.preventDefault();onCloseOverview();}}}>
         <button role="tab" aria-label="阅读总览" aria-selected={!activeId&&!fullPage} className="overview-tab" onClick={onSelectOverview}><BookOpen size={16}/><span>阅读总览</span></button>
         <IconButton label="关闭阅读总览" onClick={onCloseOverview}><X size={14}/></IconButton>

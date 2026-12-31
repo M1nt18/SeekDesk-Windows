@@ -5,7 +5,8 @@ export function anonymousImageFetch(session:Session):typeof fetch{
   return async(input,init={})=>{
     const url=String(input),signal=init.signal||undefined;
     if(signal?.aborted)throw signal.reason||Error('图片读取已取消');
-    try{return await session.fetch(url,{...init,method:'GET',credentials:'omit',redirect:'error',cache:'no-cache',referrerPolicy:'no-referrer'});}
+    const cacheMode=init.cache==='no-cache'?'no-cache':'default';
+    try{return await session.fetch(url,{...init,method:'GET',credentials:'omit',redirect:'error',cache:cacheMode,referrerPolicy:'no-referrer'});}
     catch(error){
       if(signal?.aborted)throw error;
       const detail=String((error as {message?:unknown;cause?:unknown})?.message||'')+' '+String((error as {cause?:unknown})?.cause||'');
@@ -19,7 +20,7 @@ export function anonymousImageFetch(session:Session):typeof fetch{
       const cleanup=()=>signal?.removeEventListener('abort',abort);
       const fail=(error:Error)=>{if(ended)return;ended=true;cleanup();if(resolved)controller?.error(error);else reject(error);};
       const abort=()=>{fail(Error('图片读取已取消'));request.abort();};
-      signal?.addEventListener('abort',abort,{once:true});request.setHeader('Cache-Control','no-cache');request.setHeader('Accept','image/*');
+      signal?.addEventListener('abort',abort,{once:true});if(cacheMode==='no-cache')request.setHeader('Cache-Control','no-cache');request.setHeader('Accept','image/*');
       request.on('redirect',(status,_method,target)=>{if(ended)return;resolved=true;ended=true;cleanup();resolve(new Response(null,{status,headers:{Location:target}}));request.abort();});
       request.on('error',fail);
       request.on('response',incoming=>{

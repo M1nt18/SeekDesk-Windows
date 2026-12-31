@@ -46,6 +46,7 @@ const wait=async predicate=>{const deadline=Date.now()+5000;while(!await predica
   await app.evaluate(()=>{global.__settingsExtension.failPreference=true;});await automatic.click();await page.getByRole('alert').filter({hasText:'自动检查更新设置保存失败'}).waitFor();assert.equal(await automatic.getAttribute('aria-checked'),'false');assert.doesNotMatch(await page.locator('.settings-content').innerText(),/synthetic private/);
   await automatic.click();await wait(async()=>await app.evaluate(()=>global.__settingsExtension.preferences.automaticUpdates!==false)&&await automatic.getAttribute('aria-checked')==='true');assert.equal(await automatic.getAttribute('aria-checked'),'true');check('Failed preference saves retain the prior switch value and expose no native details');
   await page.locator('.sidebar-bottom').getByRole('button',{name:'扩展中心',exact:true}).click();
+  await page.locator('.extension-card').first().waitFor();
   assert.equal(await page.locator('.extension-card').count(),2);await page.locator('.extensions-page .section-tabs').getByRole('button',{name:/全部扩展/}).click();
   assert.equal(await page.locator('.extension-card').count(),8);assert.deepEqual(await page.locator('.extension-catalog-section>h2').allTextContents(),['未安装','已安装']);
   const cardStyles=await page.locator('.extension-card').evaluateAll(cards=>cards.map(card=>({installed:card.dataset.installed,border:getComputedStyle(card).borderTopStyle,bg:getComputedStyle(card).backgroundColor,icons:card.querySelectorAll('.extension-icon svg').length})));

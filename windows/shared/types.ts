@@ -159,7 +159,10 @@ export interface SeekDeskAPI extends ParityAPI,DesktopAPI,UserProfilesAPI,Readin
   onWindowMaximizedChange?(callback: (maximized: boolean) => void): () => void;
   onNavigateBack?(callback: () => void): () => void;
   notifyInbox?(delta: {messages: number; mentions: number; replies: number}): void;
+  setUnreadBadge?(count: number): void;
   onOpenInbox?(callback: (category: 'messages' | 'mentions' | 'replies') => void): () => void;
+  onPowerResume?(callback: () => void): () => void;
+  onJumpAction?(callback: (action: 'compose' | 'notifications' | 'settings') => void): () => void;
   onAccountChange(callback: (account: AccountState) => void): () => void;
   onOfficialChange(callback: (state: OfficialViewState) => void): () => void;
 }

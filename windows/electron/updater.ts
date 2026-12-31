@@ -1,6 +1,7 @@
 import fs from 'node:fs/promises';
 import {createReadStream} from 'node:fs';
 import {createHash} from 'node:crypto';
+import {renameWithRetry} from './atomic-write';
 import path from 'node:path';
 import {execFile} from 'node:child_process';
 import {promisify} from 'node:util';
@@ -435,7 +436,7 @@ export class UpdaterService {
     try{
       try{const stat=await this.io.lstat(temporary);if(!stat.isFile()||stat.isSymbolicLink())throw new Error('更新缓存位置无效');}catch(error){if(errorCode(error)!=='ENOENT')throw error;}
       this.assertActive();await this.io.writeFile(temporary,JSON.stringify(receipt),{encoding:'utf8',signal:this.lifecycle.signal});
-      this.assertActive();await this.io.rename(temporary,file);this.assertActive();
+      this.assertActive();await renameWithRetry(this.io,temporary,file,this.lifecycle.signal);this.assertActive();
     }finally{await this.io.unlink(temporary).catch(error=>{if(errorCode(error)!=='ENOENT')throw error;});}
   }
   private async readReceipt():Promise<Receipt|undefined> {

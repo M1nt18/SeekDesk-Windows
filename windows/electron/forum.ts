@@ -48,53 +48,57 @@ function contentUrl(input: string | undefined,link=false): string | undefined {
   } catch { return undefined; }
 }
 
+const sanitizeOptions: sanitizeHtml.IOptions = {
+  allowedTags: ['p', 'br', 'div', 'span', 'strong', 'b', 'em', 'i', 'u', 's', 'del', 'a', 'img',
+    'blockquote', 'pre', 'code', 'ul', 'ol', 'li', 'h1', 'h2', 'h3', 'h4', 'h5', 'h6', 'hr',
+    'table', 'thead', 'tbody', 'tfoot', 'tr', 'th', 'td', 'caption', 'details', 'summary', 'kbd', 'sup', 'sub'],
+  allowedAttributes: {
+    a: ['href', 'title', 'target', 'rel'], img: ['src', 'alt', 'title', 'loading', 'referrerpolicy','class'],
+    th: ['colspan', 'rowspan'], td: ['colspan', 'rowspan'], ol: ['start'], code: ['class'],
+    div: ['class'], span: ['class','style'], pre: ['class'],
+  },
+  allowedClasses: { code: [/^language-[a-z0-9-]{1,30}$/],div:['nsk-magic-tabs','nsk-magic-tab-title','nsk-magic-tab-body'],span:['nsk-magic-tab-title','seekdesk-terminal-span'],pre:['seekdesk-terminal','seekdesk-terminal-unavailable'],img:['sticker'] },
+  allowedStyles:{span:{color:[/^(?:#[0-9a-fA-F]{3,8}|rgba?\([\d\s,.%]+\))$/], 'background-color':[/^(?:#[0-9a-fA-F]{3,8}|rgba?\([\d\s,.%]+\))$/],'font-weight':[/^(?:bold|[1-9]00)$/]}},
+  allowedSchemes: ['https','http'], allowedSchemesByTag:{img:['https']},allowProtocolRelative: false,
+  nonTextTags: ['script', 'style', 'textarea', 'option', 'noscript', 'iframe', 'object', 'embed', 'template', 'svg', 'math'],
+  transformTags: {
+    a: (_tag, attribs) => ({tagName: 'a', attribs: {
+      ...(contentUrl(attribs.href,true) ? {href: contentUrl(attribs.href,true)!} : {}),
+      ...(attribs.title ? {title: attribs.title} : {}), target: '_blank', rel: 'noopener noreferrer',
+    }}),
+    img: (_tag, attribs) => ({tagName: 'img', attribs: {
+      ...(contentUrl(attribs.src) ? {src: contentUrl(attribs.src)!} : {}),
+      ...(attribs.class?.split(/\s+/).includes('sticker')?{class:'sticker'}:{}),
+      alt: attribs.alt || '帖子图片', loading: 'lazy', referrerpolicy: 'no-referrer',
+    }}),
+  },
+  exclusiveFilter: frame => frame.tag === 'img' && !frame.attribs.src,
+};
+
 /** Untrusted forum HTML is rendered locally only after applying this allowlist. */
 export function sanitizeContent(html: string): string {
-  return sanitizeHtml(typeof html === 'string' ? html.slice(0, 2_000_000) : '', {
-    allowedTags: ['p', 'br', 'div', 'span', 'strong', 'b', 'em', 'i', 'u', 's', 'del', 'a', 'img',
-      'blockquote', 'pre', 'code', 'ul', 'ol', 'li', 'h1', 'h2', 'h3', 'h4', 'h5', 'h6', 'hr',
-      'table', 'thead', 'tbody', 'tfoot', 'tr', 'th', 'td', 'caption', 'details', 'summary', 'kbd', 'sup', 'sub'],
-    allowedAttributes: {
-      a: ['href', 'title', 'target', 'rel'], img: ['src', 'alt', 'title', 'loading', 'referrerpolicy','class'],
-      th: ['colspan', 'rowspan'], td: ['colspan', 'rowspan'], ol: ['start'], code: ['class'],
-      div: ['class'], span: ['class','style'], pre: ['class'],
-    },
-    allowedClasses: { code: [/^language-[a-z0-9-]{1,30}$/],div:['nsk-magic-tabs','nsk-magic-tab-title','nsk-magic-tab-body'],span:['nsk-magic-tab-title','seekdesk-terminal-span'],pre:['seekdesk-terminal','seekdesk-terminal-unavailable'],img:['sticker'] },
-    allowedStyles:{span:{color:[/^(?:#[0-9a-fA-F]{3,8}|rgba?\([\d\s,.%]+\))$/], 'background-color':[/^(?:#[0-9a-fA-F]{3,8}|rgba?\([\d\s,.%]+\))$/],'font-weight':[/^(?:bold|[1-9]00)$/]}},
-    allowedSchemes: ['https','http'], allowedSchemesByTag:{img:['https']},allowProtocolRelative: false,
-    nonTextTags: ['script', 'style', 'textarea', 'option', 'noscript', 'iframe', 'object', 'embed', 'template', 'svg', 'math'],
-    transformTags: {
-      a: (_tag, attribs) => ({tagName: 'a', attribs: {
-        ...(contentUrl(attribs.href,true) ? {href: contentUrl(attribs.href,true)!} : {}),
-        ...(attribs.title ? {title: attribs.title} : {}), target: '_blank', rel: 'noopener noreferrer',
-      }}),
-      img: (_tag, attribs) => ({tagName: 'img', attribs: {
-        ...(contentUrl(attribs.src) ? {src: contentUrl(attribs.src)!} : {}),
-        ...(attribs.class?.split(/\s+/).includes('sticker')?{class:'sticker'}:{}),
-        alt: attribs.alt || '帖子图片', loading: 'lazy', referrerpolicy: 'no-referrer',
-      }}),
-    },
-    exclusiveFilter: frame => frame.tag === 'img' && !frame.attribs.src,
-  });
+  return sanitizeHtml(typeof html === 'string' ? html.slice(0, 2_000_000) : '', sanitizeOptions);
 }
 
 const text = (value: unknown): string => typeof value === 'string' ? value :
   typeof value === 'number' ? String(value) : value && typeof value === 'object' && '#text' in value ?
     text((value as Record<string, unknown>)['#text']) : '';
 
-export function parseRss(xml: string): Post[] {
+const rssParser = new XMLParser({ignoreAttributes: true, parseTagValue: false, trimValues: true,
+  processEntities: true, isArray: name => name === 'item'});
+
+export function parseRss(xml: string, options: {sanitizeSummary?: boolean} = {}): Post[] {
   if (typeof xml !== 'string' || xml.length > 10_000_000 || /<!\s*(?:DOCTYPE|ENTITY)\b/i.test(xml)) {
     throw new Error('公开 RSS 文档无效。');
   }
   if (XMLValidator.validate(xml) !== true) throw new Error('公开 RSS 文档解析失败。');
-  const parser = new XMLParser({ignoreAttributes: true, parseTagValue: false, trimValues: true,
-    processEntities: true, isArray: name => name === 'item'});
-  const data = parser.parse(xml);
+  const data = rssParser.parse(xml);
   if (!data?.rss?.channel || typeof data.rss.channel !== 'object') throw new Error('服务器未返回有效 RSS。');
   const channel = data.rss.channel;
   const items: unknown[] = Array.isArray(channel.item) ? channel.item : [];
   const seen = new Set<string>();
   const posts: Post[] = [];
+  const sanitizeSummary = options.sanitizeSummary !== false;
   for (const value of items.slice(0, 500)) {
     if (!value || typeof value !== 'object') continue;
     const item = value as Record<string, unknown>;
@@ -106,9 +110,10 @@ export function parseRss(xml: string): Post[] {
     seen.add(id);
     const date = text(item.pubDate);
     const parsedDate = new Date(date);
+    const rawSummary = text(item.description || item['content:encoded']);
     posts.push({id, url, title, author: text(item['dc:creator'] || item.author).slice(0, 200),
       category: text(item.category).slice(0, 100), published: Number.isNaN(parsedDate.getTime()) ? '' : parsedDate.toISOString(),
-      summary: sanitizeContent(text(item.description || item['content:encoded']))});
+      summary: sanitizeSummary ? sanitizeContent(rawSummary) : rawSummary.slice(0, 200_000)});
   }
   if (items.length && !posts.length) throw new Error('RSS 中未找到可读取的 NodeSeek 帖子。');
   return posts;
@@ -207,12 +212,16 @@ export const extractThreadScript = String.raw`(() => {
       return memberId>0?memberId:undefined;
     } catch {return undefined;}
   };
+  const hiddenCache = new WeakMap();
   const hidden = node => {
-    for(let current=node;current&&current!==main.parentElement;current=current.parentElement){
-      const style=getComputedStyle(current);
-      if(current.hidden||current.getAttribute('aria-hidden')==='true'||style.display==='none'||style.visibility==='hidden'||style.visibility==='collapse')return true;
-    }
-    return false;
+    if (!node || node === main.parentElement || node.nodeType !== 1) return false;
+    const cached = hiddenCache.get(node);
+    if (cached !== undefined) return cached;
+    const style = getComputedStyle(node);
+    const ownHidden = Boolean(node.hidden || node.getAttribute('aria-hidden') === 'true' || style.display === 'none' || style.visibility === 'hidden' || style.visibility === 'collapse');
+    const result = ownHidden || hidden(node.parentElement);
+    hiddenCache.set(node, result);
+    return result;
   };
   // The official comments list starts with hot/pinned copies, including floors
   // from other pages. Keep the root first and retain those off-page comments.

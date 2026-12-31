@@ -151,3 +151,27 @@ test('exchange source falls back after market failure and shares quote request l
   const service=new ExtensionsService(defaultExtensions(),{now:()=>now,fetchPublic:async url=>{if(url.includes('live-rates')){marketCalls++;throw new Error('offline');}hourlyCalls++;return json({base:'USD',timestamp:now/1000,rates:{USD:1,CNY:'7.2',EUR:'0.9'}});}});
   assert.equal((await service.exchangeRates('EUR')).rates.CNY,8);assert.equal((await service.exchangeRates('CNY')).rates.USD,1/7.2);assert.equal(marketCalls,1);assert.equal(hourlyCalls,1);service.dispose();
 });
+test('pollKeywords skips redundant persistence on unchanged 304 responses while still updating lastCheck',async()=>{
+  const clock=timers(),state=enabledState(['keywords']);state.watchWords='CN2';
+  let changes=0,calls=0,at=now;
+  const service=new ExtensionsService(state,{...clock,now:()=>at,onChange:()=>{changes++;},fetchPublic:async()=>{calls++;return calls===1?new Response(rss(['701']),{headers:{etag:'"e1"'}}):new Response(null,{status:304});}});
+  await service.pollKeywords();
+  assert.equal(changes,1);
+  const firstCheck=service.getState().lastCheck;
+  at+=15000;
+  await service.pollKeywords();
+  assert.equal(changes,1,'Unchanged 304 must not trigger redundant persistence or UI broadcasts');
+  assert.notEqual(service.getState().lastCheck,firstCheck);
+  service.dispose();
+});
+test('resumeFromSleep reschedules overdue automatic attendance after crossing Beijing midnight',async()=>{
+  const clock=timers(),state=enabledState(['attendance']);state.autoAttendance=true;
+  let at=now;
+  const service=new ExtensionsService(state,{...clock,now:()=>at,getAccount:()=>({status:'signed-in',id:1}),readAttendance:async()=>({kind:'alreadyCompleted'})});
+  await service.attend();
+  assert.ok([...clock.pending.values()][0].ms>10000);
+  at=nextBeijingMidnight(now)+60000;
+  service.resumeFromSleep();
+  assert.equal([...clock.pending.values()][0].ms,3000);
+  service.dispose();
+});

@@ -98,12 +98,25 @@ const api: SeekDeskAPI = {
     return () => ipcRenderer.removeListener('app:navigate-back', handler);
   },
   notifyInbox: delta => ipcRenderer.send('app:inbox-notify', delta),
+  setUnreadBadge: count => ipcRenderer.send('app:unread-badge', count),
   onOpenInbox: callback => {
     const handler = (_event: Electron.IpcRendererEvent, category: unknown) => {
       if (category === 'messages' || category === 'mentions' || category === 'replies') callback(category);
     };
     ipcRenderer.on('app:open-inbox', handler);
     return () => ipcRenderer.removeListener('app:open-inbox', handler);
+  },
+  onPowerResume: callback => {
+    const handler = () => callback();
+    ipcRenderer.on('app:power-resume', handler);
+    return () => ipcRenderer.removeListener('app:power-resume', handler);
+  },
+  onJumpAction: callback => {
+    const handler = (_event: Electron.IpcRendererEvent, action: unknown) => {
+      if (action === 'compose' || action === 'notifications' || action === 'settings') callback(action);
+    };
+    ipcRenderer.on('app:jump-action', handler);
+    return () => ipcRenderer.removeListener('app:jump-action', handler);
   },
   onAccountChange: callback => {
     const handler = (_event: Electron.IpcRendererEvent, state: AccountState) => callback(state);

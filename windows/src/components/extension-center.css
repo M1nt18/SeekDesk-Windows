@@ -12,13 +12,13 @@
 .extension-catalog .extension-card:hover{border-color:var(--accent)}
 .extension-catalog .extension-card:focus-visible{outline:2px solid var(--accent);outline-offset:2px}
 .extension-card-top{display:flex;align-items:center;justify-content:space-between;gap:6px}
-.extensions-page .extension-icon{width:36px;height:36px;flex-shrink:0;display:grid;place-items:center;border-radius:8px;background:var(--accent-soft);color:var(--accent)}
+.extensions-page .extension-icon{width:36px;height:36px;flex-shrink:0;display:grid;place-items:center;border-radius:8px;background:var(--accent-soft);color:var(--accent);margin-bottom:0}
 .extension-catalog .extension-card h2{font-size:max(12px,.875rem);font-weight:600;line-height:1.4;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;margin:0}
 .extension-catalog .extension-card p{font-size:max(12px,.75rem);line-height:1.5;color:var(--secondary);margin:0;display:-webkit-box;-webkit-line-clamp:2;-webkit-box-orient:vertical;overflow:hidden}
 .extension-status-pill{display:inline-flex;align-items:center;gap:3px;flex-shrink:0;font-size:max(12px,.65rem);font-weight:600;padding:3px 6px;border-radius:999px;color:var(--secondary);background:var(--surface)}
 .extension-status-pill.active{color:#20775e;background:color-mix(in srgb,#20775e 12%,transparent)}
 :root[data-theme=dark] .extension-status-pill.active{color:#84cdb6;background:color-mix(in srgb,#84cdb6 12%,transparent)}
-.extension-detail{padding:20px;background:var(--app)}
+.extensions-page>.page-scroll.extension-detail,.extension-detail{padding:20px;background:var(--app)}
 .extension-detail-card{width:min(700px,100%);margin:0 auto;padding:18px;background:var(--surface-alt);border:1px solid var(--line);border-radius:9px;min-width:0}
 .extension-detail-card>header{display:flex;align-items:center;gap:12px;flex-wrap:wrap}
 .extension-detail-intro{flex:1;min-width:150px}
@@ -28,9 +28,12 @@
 .extension-attribution{display:flex;align-items:flex-start;flex-direction:column;gap:7px;margin-top:18px}
 .extension-attribution .text-button{padding:0;font-size:max(12px,.8rem);text-align:left}
 .extension-controls{display:flex;flex-direction:column;gap:12px}
+.hot-ranking-settings{display:flex;flex-direction:column;gap:12px}
 .extension-controls>.primary-button,.extension-controls>.secondary-button,.extension-controls>.calculator-site-link{align-self:flex-start}
 .extension-controls>.field-label,.extension-controls .field-label{margin:0}
 .extension-controls>.setting-row{padding:0}
+.extension-controls .calculator-site-link{display:inline-flex;align-items:center;gap:6px;color:var(--accent);font-size:max(12px,.82rem);padding:4px 0}
+.extension-controls .calculator-site-link:hover:not([aria-disabled=true]){text-decoration:underline}
 .extension-controls .calculator-site-link[aria-disabled=true]{color:var(--muted);cursor:default}
 .extension-detail-card .extension-remove{color:var(--danger,#b72d40);font-size:max(12px,.8rem);padding:0}
 :root[data-theme=dark] .extension-detail-card .extension-remove{color:var(--danger,#f08d98)}

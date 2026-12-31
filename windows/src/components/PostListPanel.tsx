@@ -48,7 +48,7 @@ export function PostListPanel({compact,title,listing,listingLoading,listingError
       event.preventDefault();onSelectedIndex(index);onOpenPost(posts[index],event.ctrlKey||event.metaKey);
     }
   }}>
-    <div className="list-heading"><h1><Compass size={20}/>{title}</h1><IconButton label="刷新帖子列表" disabled={listingLoading} onClick={onRefresh}><RefreshCw size={18} className={listingLoading?'spin':''}/></IconButton></div>
+    <div className="list-heading"><h1><Compass size={20}/><span>{title}</span></h1><IconButton label="刷新帖子列表" disabled={listingLoading} onClick={onRefresh}><RefreshCw size={18} className={listingLoading?'spin':''}/></IconButton></div>
     <div className="list-toolbar">
       <div className="segmented"><button className={order==='postTime'?'selected':''} onClick={()=>onOrder('postTime')}>最新帖子</button><button className={order==='replyTime'?'selected':''} onClick={()=>onOrder('replyTime')}>最新回复</button></div>
       {searching&&<IconButton label="退出搜索" onClick={onExitSearch}><X size={17}/></IconButton>}

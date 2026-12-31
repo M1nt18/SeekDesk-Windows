@@ -3,7 +3,7 @@ import assert from 'node:assert/strict';
 import fs from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
-import {atomicWriteFile} from '../electron/atomic-write';
+import {atomicWriteFile,renameWithRetry} from '../electron/atomic-write';
 
 test('atomicWriteFile retries transient Windows NTFS lock errors and replaces target cleanly',async()=>{
   const dir=await fs.mkdtemp(path.join(os.tmpdir(),'seekdesk-atomic-retry-'));
@@ -44,4 +44,12 @@ test('atomicWriteFile fails immediately on non-retryable errors and cleans up te
     assert.equal(await fs.readFile(target,'utf8'),'keep');
     assert.deepEqual(await fs.readdir(dir),['state.json']);
   }finally{await fs.rm(dir,{recursive:true,force:true});}
+});
+
+test('renameWithRetry stops immediately when AbortSignal is aborted',async()=>{
+  const controller=new AbortController();
+  controller.abort(new Error('cancelled'));
+  let calls=0;
+  await assert.rejects(()=>renameWithRetry({rename:async()=>{calls++;}},'a','b',controller.signal),/cancelled/);
+  assert.equal(calls,0);
 });

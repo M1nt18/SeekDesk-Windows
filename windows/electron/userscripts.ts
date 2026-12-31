@@ -239,6 +239,10 @@ export class UserscriptHost {
     await Promise.all(names.map(async name=>{result[name]=await fs.readFile(path.join(this.vendor,name),'utf8');}));
     const font=(await fs.readFile(path.join(this.vendor,'layui-icon.woff2'))).toString('base64');
     result['layui.css']=result['layui.css'].replace(/url\([^)]*iconfont[^)]*\)/g,`url(data:font/woff2;base64,${font})`);
+    result.__resources=JSON.stringify({highlightStyle:'data:text/css;base64,'+Buffer.from(result['highlight-light.css']).toString('base64'),highlightStyle_dark:'data:text/css;base64,'+Buffer.from(result['highlight-dark.css']).toString('base64')});
+    result.__layuiCss=JSON.stringify(result['layui.css']);
+    result.__layuiDarkCss=JSON.stringify(result['layui-dark.css']);
+    result.__adaptedUserscript=adaptUserscriptSource(result['nodeseek-pro.user.js']);
     this.assets=result;return result;
   }
   async inject(contents:WebContents) {
@@ -262,7 +266,7 @@ export class UserscriptHost {
 }
 
 export function buildUserscriptRuntime(input:{values:Stored;config:unknown;assets:Record<string,string>}):string {
-  const resources={highlightStyle:'data:text/css;base64,'+Buffer.from(input.assets['highlight-light.css']).toString('base64'),highlightStyle_dark:'data:text/css;base64,'+Buffer.from(input.assets['highlight-dark.css']).toString('base64')};
+  const resourcesJson=input.assets.__resources||JSON.stringify({highlightStyle:'data:text/css;base64,'+Buffer.from(input.assets['highlight-light.css']).toString('base64'),highlightStyle_dark:'data:text/css;base64,'+Buffer.from(input.assets['highlight-dark.css']).toString('base64')});
   const preparation=String.raw`(() => {
     if(window.__seekdeskProRuntime)return {status:'already-running',version:'1.0.8'};
     const bridge=window.__seekdeskGM;if(!bridge)throw Error('NodeSeek Pro隔离桥未建立');
@@ -293,7 +297,8 @@ export function buildUserscriptRuntime(input:{values:Stored;config:unknown;asset
     const GM_unregisterMenuCommand=id=>menus.delete(id);
     GM_registerMenuCommand('API 凭据（客户端）',()=>{void bridge.credentials?.().catch(reportError);});
     const maskCredentialInputs=()=>{if(typeof document==='undefined'||!document.body)return;for(const input of document.querySelectorAll('input')){if(/api[_-]?key|nsx-ai-key/i.test(input.name||input.id)){input.type='text';input.readOnly=true;input.disabled=true;input.value=(/ai_comment|nsx-ai-key/.test(input.name||input.id)?credentialState.aiConfigured:credentialState.nodeimageConfigured)?'已配置（客户端保管）':'';input.setAttribute('value',input.value);input.placeholder='请在客户端设置中配置';input.title='密钥只在客户端录入；官网页面不会获得实际密钥';}}};
-    new MutationObserver(maskCredentialInputs).observe(document.body,{childList:true,subtree:true});
+    let maskFrame=0;
+    new MutationObserver(records=>{if(maskFrame||!records.some(record=>record.addedNodes.length>0))return;maskFrame=requestAnimationFrame(()=>{maskFrame=0;maskCredentialInputs();});}).observe(document.body,{childList:true,subtree:true});
     const GM_getResourceURL=name=>resources[name] || '';
     const GM_addStyle=css=>{const style=document.createElement('style');style.textContent=String(css);document.head.append(style);return style;};
     const GM_addElement=(parent,tag,attributes)=>{if(typeof parent==='string'){attributes=tag;tag=parent;parent=document.head;}const node=document.createElement(tag);for(const [name,value]of Object.entries(attributes||{})){if(name==='textContent')node.textContent=String(value);else node.setAttribute(name,String(value));}(parent||document.head).append(node);return node;};
@@ -327,6 +332,6 @@ export function buildUserscriptRuntime(input:{values:Stored;config:unknown;asset
     window.hljs?.highlightAll?.();
     return {status:'running',version:'1.0.8',menus:menus.size};
   })()`;
-  const replacements:Record<string,string>={__VALUES__:JSON.stringify(initialUserscriptValues(publicUserscriptValues(input.values))),__CONFIG__:JSON.stringify(input.config),__RESOURCES__:JSON.stringify(resources),__LAYUI_CSS__:JSON.stringify(input.assets['layui.css']),__LAYUI_DARK_CSS__:JSON.stringify(input.assets['layui-dark.css']),__LAYUI_JS__:input.assets['layui.js'],__HIGHLIGHT_JS__:input.assets['highlight.js'],__USERSCRIPT__:adaptUserscriptSource(input.assets['nodeseek-pro.user.js'])};
+  const replacements:Record<string,string>={__VALUES__:JSON.stringify(initialUserscriptValues(publicUserscriptValues(input.values))),__CONFIG__:JSON.stringify(input.config),__RESOURCES__:resourcesJson,__LAYUI_CSS__:input.assets.__layuiCss||JSON.stringify(input.assets['layui.css']),__LAYUI_DARK_CSS__:input.assets.__layuiDarkCss||JSON.stringify(input.assets['layui-dark.css']),__LAYUI_JS__:input.assets['layui.js'],__HIGHLIGHT_JS__:input.assets['highlight.js'],__USERSCRIPT__:input.assets.__adaptedUserscript||adaptUserscriptSource(input.assets['nodeseek-pro.user.js'])};
   return preparation.replace(/__(?:VALUES|CONFIG|RESOURCES|LAYUI_CSS|LAYUI_DARK_CSS|LAYUI_JS|HIGHLIGHT_JS|USERSCRIPT)__/g,token=>replacements[token]);
 }

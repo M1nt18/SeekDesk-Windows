@@ -19,6 +19,7 @@ interface WindowPort {
   isMaximized(): boolean;
   isMinimized(): boolean;
   getNormalBounds(): Rectangle;
+  setBounds?(bounds: Rectangle): void;
   maximize(): void;
   minimize(): void;
   restore(): void;
@@ -35,7 +36,7 @@ interface TrayPort {
   setContextMenu(menu: any): void;
   destroy(): void;
 }
-interface DisplayPort {workArea: Rectangle}
+interface DisplayPort {workArea: Rectangle; scaleFactor?: number}
 export interface DesktopWindowOptions {
   directory: string;
   app: AppPort;
@@ -172,7 +173,17 @@ export class DesktopWindowController {
 
   /** Apply after attach; the caller retains control of ready-to-show. */
   restore(): void {
-    if (this.state.maximized && this.window && !this.window.isDestroyed()) this.window.maximize();
+    if (!this.window || this.window.isDestroyed()) return;
+    if (this.state.maximized) {this.window.maximize();return;}
+    if (this.state.bounds && this.window.setBounds) {
+      const displays = this.options.screen.getAllDisplays();
+      const primary = this.options.screen.getPrimaryDisplay();
+      const fit = fitWindowBounds(this.state.bounds, displays.map(d => d.workArea), primary.workArea);
+      const target = displays.find(d => fit.x >= d.workArea.x && fit.x < d.workArea.x + d.workArea.width && fit.y >= d.workArea.y && fit.y < d.workArea.y + d.workArea.height);
+      if (target && primary.scaleFactor && target.scaleFactor && target.scaleFactor !== primary.scaleFactor) {
+        this.window.setBounds({x:fit.x,y:fit.y,width:fit.width,height:fit.height});
+      }
+    }
   }
 
   getPreferences(): DesktopWindowPreferences {return {closeBehavior:this.state.closeBehavior,...(this.state.automaticUpdates===false?{automaticUpdates:false}:{})};}

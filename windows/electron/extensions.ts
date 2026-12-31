@@ -135,6 +135,19 @@ export class ExtensionsService {
     }
   }
   accountChanged() {this.clear(this.attendanceTimer);if(this.active('attendance')&&this.state.autoAttendance)this.attendanceTimer=this.schedule(()=>void this.attend(this.state.attendanceMode,true).catch(()=>{}),1000);}
+  resumeFromSleep() {
+    if(this.disposed)return;
+    if(this.active('attendance')&&this.state.autoAttendance&&!this.attendancePending){
+      const account=this.hooks.getAccount?.(),day=beijingDay(this.now());
+      const doneToday=Boolean(account?.id&&this.state.attendanceOwner===account.id&&this.state.attendance?.date===day&&['completed','alreadyCompleted'].includes(this.state.attendance.kind));
+      this.clear(this.attendanceTimer);
+      this.attendanceTimer=this.schedule(()=>void this.attend(this.state.attendanceMode,true).catch(()=>{}),doneToday?nextBeijingMidnight(this.now())-this.now():3000);
+    }
+    if(this.active('keywords')&&!this.watchPending&&keywordGroups(this.state.watchWords).length){
+      this.clear(this.watchTimer);
+      this.watchTimer=this.schedule(()=>void this.pollKeywords(),2000);
+    }
+  }
   dispose() {this.disposed=true;this.epoch++;this.clear(this.watchTimer);this.clear(this.attendanceTimer);this.hooks.onBossKey?.(false,this.getState());}
   private async request(url:string,init:RequestInit={}):Promise<Response> {
     if(this.disposed)throw new Error('扩展已停止。');
@@ -179,15 +192,19 @@ export class ExtensionsService {
       const response=await this.request(RSS_URL,{headers});
       if(response.status===429||response.status===503){delay=retryAfter(response.headers.get('retry-after'),this.now());throw new Error(`RSS 暂时限流，${Math.ceil(delay/1000)} 秒后重试。`);}
       if(response.status!==304&&!response.ok)throw new Error(`RSS 返回 HTTP ${response.status}。`);
-      const posts=response.status===304?[]:parseRss(await this.body(response,2000000));
+      const posts=response.status===304?[]:parseRss(await this.body(response,2000000),{sanitizeSummary:false});
       if(this.disposed||epoch!==this.epoch)return;
       this.etag=response.headers.get('etag')||this.etag;this.modified=response.headers.get('last-modified')||this.modified;
-      const history=this.state.watchHistory&&JSON.stringify(this.state.watchHistory.terms)===JSON.stringify(terms)?this.state.watchHistory:{terms,ids:[]};
-      const seen=new Set(history.ids),hits:KeywordHit[]=[];
+      const hadHistory=Boolean(this.state.watchHistory&&JSON.stringify(this.state.watchHistory.terms)===JSON.stringify(terms));
+      const history=hadHistory?this.state.watchHistory!:{terms,ids:[]};
+      const seen=new Set(history.ids),previousSeenCount=seen.size,hits:KeywordHit[]=[];
       for(const post of posts){if(seen.has(post.id))continue;seen.add(post.id);if(isBlocked(this.state,post.authorId,post.author))continue;const words=matchingWords(post,groups);if(words.length)hits.push({post,words,date:new Date(this.now()).toISOString()});}
+      const hadError=Boolean(this.state.watchError);
+      const durableChanged=!hadHistory||seen.size!==previousSeenCount||hits.length>0||hadError;
       this.state.watchHistory={terms,ids:[...seen].slice(-1000)};this.state.hits=[...hits,...this.state.hits].slice(0,60);this.state.unread=Math.min(60,this.state.unread+hits.length);
       this.state.lastCheck=new Date(this.now()).toISOString();this.state.watchError=undefined;this.watchFailures=0;
-      this.emit();for(const hit of hits)this.hooks.onMatch?.(hit);
+      if(durableChanged)this.emit();
+      for(const hit of hits)this.hooks.onMatch?.(hit);
     }catch(error){if(epoch===this.epoch&&!this.disposed){this.state.watchError=error instanceof Error?error.message:String(error);this.emit();if(delay===10000)delay=Math.min(120000,10000*2**Math.min(4,++this.watchFailures));}}
     finally {this.watchPending=false;if(!this.disposed&&this.active('keywords')&&keywordGroups(this.state.watchWords).length){this.clear(this.watchTimer);this.watchTimer=this.schedule(()=>void this.pollKeywords(),epoch===this.epoch?delay:1000);}}
   }

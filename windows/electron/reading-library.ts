@@ -1,6 +1,7 @@
 import fs from 'node:fs/promises';
 import path from 'node:path';
 import {createHash,randomUUID} from 'node:crypto';
+import {renameWithRetry} from './atomic-write';
 import type {Post} from '../shared/types';
 import type {LibraryEntry,ReadingLibraryMutation,ReadingLibraryState} from '../shared/library';
 import {READING_BOOKMARK_LIMIT,READING_HISTORY_LIMIT} from '../shared/library';
@@ -165,7 +166,7 @@ export class ReadingLibraryStore {
       const previous=await this.readTarget();
       if((previous===undefined?undefined:digest(previous))!==this.diskHash)throw new Error('library changed');
       await this.io.writeFile(temporary,snapshot,{encoding:'utf8',flag:'wx'});
-      await this.io.rename(temporary,this.target);
+      await renameWithRetry(this.io,temporary,this.target);
     }catch{throw new Error('本地资料库未能保存，原资料已保留；请重试，若文件已在其他位置改变请重新启动应用');}
     finally{await this.io.unlink(temporary).catch(()=>{});}
   }

@@ -18,7 +18,7 @@
 .desktop-update-progress progress::-webkit-progress-value { background: var(--accent); border-radius: 4px; }
 .desktop-update-progress > div { display: flex; justify-content: space-between; gap: 12px; flex-wrap: wrap; margin-top: 5px; color: var(--secondary); }
 @media(max-width: 800px) {
-  .desktop-close-settings .setting-row { flex-wrap: wrap; }
-  .desktop-close-settings select { width: 100%; }
+  .settings-card .desktop-close-settings .setting-row, .desktop-close-settings .setting-row { flex-wrap: wrap; }
+  .settings-card .desktop-close-settings select, .desktop-close-settings select { width: 100%; max-width: 100%; }
   .desktop-update-card { padding: 14px; }
 }

@@ -1,4 +1,5 @@
 .profile-overview {padding:16px;border:1px solid var(--line);border-radius:8px;background:var(--surface);min-width:0;}
+.profile-introduction .profile-overview {margin:16px 0;}
 .profile-overview>h3 {font-size:1rem;margin:0 0 13px;}
 .profile-overview>p {font-size:max(12px,.85rem);line-height:1.8;}
 .profile-readme {font-size:max(12px,.9rem);min-width:0;overflow-wrap:anywhere;}

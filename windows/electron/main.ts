@@ -1,7 +1,9 @@
 import {anonymousImageFetch} from './image-network';
+import {atomicWriteFile} from './atomic-write';
 import {randomUUID} from 'node:crypto';
 import {existsSync} from 'node:fs';
-import { app, autoUpdater, BrowserWindow, WebContentsView, ipcMain, session, shell, clipboard, Notification, globalShortcut, nativeImage, nativeTheme, dialog, screen, Tray, Menu, safeStorage, type Session, type IpcMainInvokeEvent, type WebContents, type MenuItemConstructorOptions } from 'electron';
+import {deflateSync} from 'node:zlib';
+import { app, autoUpdater, BrowserWindow, WebContentsView, ipcMain, session, shell, clipboard, Notification, globalShortcut, nativeImage, nativeTheme, dialog, screen, Tray, Menu, safeStorage, powerMonitor, type Session, type IpcMainInvokeEvent, type WebContents, type MenuItemConstructorOptions } from 'electron';
 import path from 'node:path';
 import fs from 'node:fs/promises';
 import { pathToFileURL } from 'node:url';
@@ -43,9 +45,23 @@ let calculatorSession: Session;
 const CALCULATOR_URL='https://sy.3xme.com/';
 let officialState: OfficialViewState = {visible:false,url:'',loading:false,purpose:'login'};
 let officialPoll: ReturnType<typeof setInterval> | undefined;
+let officialIdleTimer: ReturnType<typeof setTimeout> | undefined;
+let calculatorIdleTimer: ReturnType<typeof setTimeout> | undefined;
+let readerIdleTimer: ReturnType<typeof setTimeout> | undefined;
 let officialInspectionPending = false;
 let readerWindow: BrowserWindow | null = null;
 let profileWindow: BrowserWindow | null = null;
+let listQueueToken = 0;
+let unreadBadgeCount = 0;
+let lastMainCrashAt = 0;
+const overlayIconCache = new Map<string, Electron.NativeImage>();
+type JumpAction = 'compose' | 'notifications' | 'settings';
+function parseJumpArg(argv: string[]): JumpAction | undefined {
+  const arg = argv.find(item => item.startsWith('--jump='));
+  const value = arg?.slice('--jump='.length);
+  return value === 'compose' || value === 'notifications' || value === 'settings' ? value : undefined;
+}
+let pendingJumpAction: JumpAction | undefined = parseJumpArg(process.argv);
 // Pro queues metadata reads with a 300 ms gap; keep the same pacing while
 // retaining cache/deduplication and account-bound cancellation for every author.
 const memberProfiles = new MemberProfilesService(fetchUserProfile,{maxConcurrency:1,requestDelayMs:300,retryDelayMs:300});
@@ -125,27 +141,38 @@ let rssPending: Promise<Post[]> | null = null;
 let actionPending = false;
 const imageRequests=new Map<string,AbortController>();
 const avatarCache = new Map<number,{data:string;time:number}>();
+const avatarPending = new Map<number,Promise<string|null>>();
+const avatarFailed = new Map<number,number>();
 
 function assertLocal(event: IpcMainInvokeEvent | Electron.IpcMainEvent) {
   if (!mainWindow || event.sender !== mainWindow.webContents || event.senderFrame !== mainWindow.webContents.mainFrame || event.senderFrame.url.split('#')[0] !== rendererURL) throw new Error('无效的应用调用');
 }
 function setAccount(value: AccountState) {
-  const changed=account.status!==value.status||account.id!==value.id;
-  const identity = value.status === 'signed-in' ? `user:${value.id}` : value.status === 'signed-out' ? 'signed-out' : undefined;
+  const merged: AccountState =
+    value.status === 'unknown' || value.status === 'verification'
+      ? {...account, status: value.status}
+      : value.status === 'signed-in' && account.status === 'signed-in' && value.id === account.id && value.coin === undefined && account.coin !== undefined
+        ? {...value, coin: account.coin}
+        : value;
+  const changed=account.status!==merged.status||account.id!==merged.id;
+  const fieldChanged=changed||account.name!==merged.name||account.avatar!==merged.avatar||account.level!==merged.level||account.coin!==merged.coin;
+  const identity = merged.status === 'signed-in' ? `user:${merged.id}` : merged.status === 'signed-out' ? 'signed-out' : undefined;
   if (identity !== undefined) {
-    if (confirmedIdentity !== identity && (confirmedIdentity !== undefined || value.status === 'signed-in')) {
+    if (confirmedIdentity !== identity && (confirmedIdentity !== undefined || merged.status === 'signed-in')) {
       generation++;
       resetProfileScope();
       verificationUntil = 0;
+      clearTimeout(readerIdleTimer);
+      readerIdleTimer = undefined;
       const previousReader = readerWindow;
       readerWindow = null;
       previousReader?.destroy();
     }
     confirmedIdentity = identity;
   }
-  account = value.status==='unknown' || value.status==='verification'?{...account,status:value.status}:value;
+  account = merged;
   if(changed)extensions?.accountChanged();
-  if (mainWindow && !mainWindow.isDestroyed()) mainWindow.webContents.send('forum:account-change', account);
+  if (fieldChanged && mainWindow && !mainWindow.isDestroyed()) mainWindow.webContents.send('forum:account-change', account);
 }
 function safeHttp(value: unknown): string {
   if (typeof value !== 'string' || value.length > 4096) throw new Error('链接无效');
@@ -204,30 +231,67 @@ function updateOfficial(patch: Partial<OfficialViewState>) {
   officialState = {...officialState,...patch};
   if (mainWindow && !mainWindow.isDestroyed()) mainWindow.webContents.send('forum:view-change',officialState);
 }
-function closeOfficial() {
+function scheduleOfficialIdleCleanup(delayMs = 180_000) {
+  clearTimeout(officialIdleTimer);
+  if (!officialView || officialState.visible) return;
+  officialIdleTimer = setTimeout(() => {
+    officialIdleTimer = undefined;
+    if (!officialState.visible && officialView) destroyOfficial();
+  }, delayMs);
+}
+function scheduleCalculatorIdleCleanup(delayMs = 180_000) {
+  clearTimeout(calculatorIdleTimer);
+  if (!calculatorView || (officialState.visible && officialState.purpose === 'calculator')) return;
+  calculatorIdleTimer = setTimeout(() => {
+    calculatorIdleTimer = undefined;
+    if (!(officialState.visible && officialState.purpose === 'calculator') && calculatorView) destroyCalculator();
+  }, delayMs);
+}
+function scheduleReaderIdleCleanup() {
+  clearTimeout(readerIdleTimer);
+  if (!readerWindow || readerWindow.isDestroyed()) return;
+  readerIdleTimer = setTimeout(() => {
+    readerIdleTimer = undefined;
+    if (readerWindow && !readerWindow.isDestroyed() && !actionPending) {
+      const stale = readerWindow;
+      readerWindow = null;
+      stale.destroy();
+    }
+  }, 300_000);
+}
+function closeOfficial(quickDisposeLogin = false) {
   clearInterval(officialPoll);
   officialPoll = undefined;
   officialView?.setVisible(false);
   calculatorView?.setVisible(false);
   updateOfficial({visible:false});
+  if (officialView) scheduleOfficialIdleCleanup(quickDisposeLogin ? 5000 : 180_000);
+  if (calculatorView) scheduleCalculatorIdleCleanup(180_000);
   mainWindow?.webContents.focus();
 }
 function destroyOfficial() {
-  closeOfficial();
+  clearTimeout(officialIdleTimer);
+  officialIdleTimer = undefined;
+  if (officialState.visible && officialState.purpose !== 'calculator') closeOfficial();
   if (officialView) {
     mainWindow?.contentView.removeChildView(officialView);
-    officialView.webContents.close({waitForBeforeUnload:false});
+    if (!officialView.webContents.isDestroyed()) officialView.webContents.close({waitForBeforeUnload:false});
     officialView=null;
   }
 }
 function destroyCalculator(){
+  clearTimeout(calculatorIdleTimer);
+  calculatorIdleTimer = undefined;
   if(!calculatorView)return;
   mainWindow?.contentView.removeChildView(calculatorView);
-  calculatorView.webContents.close({waitForBeforeUnload:false});calculatorView=null;
+  if (!calculatorView.webContents.isDestroyed()) calculatorView.webContents.close({waitForBeforeUnload:false});
+  calculatorView=null;
 }
 function isCalculatorUrl(input:string){try{const url=new URL(input);return url.origin===CALCULATOR_URL.slice(0,-1)&&!url.username&&!url.password;}catch{return false;}}
 async function openCalculator(){
   if(!mainWindow||mainWindow.isDestroyed())throw new Error('客户端窗口尚未就绪');
+  clearTimeout(calculatorIdleTimer);
+  calculatorIdleTimer = undefined;
   closeOfficial();
   if(!calculatorView||calculatorView.webContents.isDestroyed()){
     const view=new WebContentsView({webPreferences:{session:calculatorSession,nodeIntegration:false,contextIsolation:true,sandbox:true,webSecurity:true,spellcheck:false}});
@@ -237,10 +301,13 @@ async function openCalculator(){
     view.webContents.on('will-navigate',(event,url)=>{if(!isCalculatorUrl(url)){event.preventDefault();try{void shell.openExternal(safeHttp(url));}catch{}}});
     view.webContents.on('will-redirect',(event,url,_inPlace,isMainFrame)=>{if(isMainFrame&&!isCalculatorUrl(url))event.preventDefault();});
     const current=()=>view===calculatorView&&officialState.purpose==='calculator';
+    const syncZoom=()=>{if(!view.webContents.isDestroyed())view.webContents.setZoomFactor((store?.settings.uiFontSize||16)/16);};
+    view.webContents.on('dom-ready',syncZoom);
     view.webContents.on('did-start-loading',()=>{if(current())updateOfficial({loading:true,error:undefined});});
     view.webContents.on('did-stop-loading',()=>{if(current())updateOfficial({loading:false});});
-    view.webContents.on('did-navigate',(_event,url)=>{if(current())updateOfficial({url});});
+    view.webContents.on('did-navigate',(_event,url)=>{syncZoom();if(current())updateOfficial({url});});
     view.webContents.on('did-fail-load',(_event,code,_description,_url,isMainFrame)=>{if(current()&&isMainFrame&&code!==-3)updateOfficial({loading:false,error:'计算器暂时无法加载，请检查网络后重试'});});
+    view.webContents.on('render-process-gone',()=>{if(view===calculatorView){destroyCalculator();if(officialState.visible&&officialState.purpose==='calculator')updateOfficial({loading:false,error:'计算器页面意外中断，请点击重新加载'});}});
   }
   updateOfficial({visible:true,purpose:'calculator',url:calculatorView.webContents.getURL()||CALCULATOR_URL,loading:!calculatorView.webContents.getURL(),error:undefined});
   calculatorView.webContents.setZoomFactor(store.settings.uiFontSize/16);
@@ -257,7 +324,7 @@ async function inspectOfficial() {
     const result=await inspectAccount(view.webContents,true);
     if (view===officialView && result.status==='signed-in') {
       verificationUntil=0;
-      if (officialState.visible && officialState.purpose==='login') closeOfficial();
+      if (officialState.visible && officialState.purpose==='login') closeOfficial(true);
     }
     return result;
   } finally {officialInspectionPending=false;}
@@ -280,6 +347,8 @@ async function openOfficial(input?: string) {
   const target = input || FORUM_ORIGIN + '/signIn.html';
   if (!isOfficialUrl(target)) throw new Error('请使用 NodeSeek 官方 HTTPS 页面');
   if (!mainWindow || mainWindow.isDestroyed()) throw new Error('客户端窗口尚未就绪');
+  clearTimeout(officialIdleTimer);
+  officialIdleTimer = undefined;
   calculatorView?.setVisible(false);
   if (!officialView || officialView.webContents.isDestroyed()) {
     officialView = new WebContentsView({webPreferences:remoteOptions(true)});
@@ -287,10 +356,16 @@ async function openOfficial(input?: string) {
     view.setVisible(false);
     mainWindow.contentView.addChildView(view);
     secureRemote(view.webContents,true);
+    const syncZoom=()=>{if(!view.webContents.isDestroyed())view.webContents.setZoomFactor((store?.settings.uiFontSize||16)/16);};
+    view.webContents.on('dom-ready',syncZoom);
+    view.webContents.on('did-navigate',syncZoom);
     view.webContents.on('did-start-loading',()=>{userscriptHost?.reset();if(view===officialView&&officialState.purpose!=='calculator')updateOfficial({loading:true,error:undefined});});
     view.webContents.on('did-stop-loading',()=>{if(view===officialView&&officialState.purpose!=='calculator')updateOfficial({loading:false});});
+    view.webContents.on('did-fail-load',(_event,code,_description,_url,isMainFrame)=>{if(view===officialView&&officialState.purpose!=='calculator'&&isMainFrame&&code!==-3)updateOfficial({loading:false,error:'官方页面加载失败，请检查网络后重试'});});
+    view.webContents.on('render-process-gone',()=>{if(view===officialView){destroyOfficial();if(officialState.visible&&officialState.purpose!=='calculator')updateOfficial({loading:false,error:'官方页面意外中断，请点击重新加载'});}});
     const loaded=()=>{
       if(view!==officialView||officialState.purpose==='calculator') return;
+      syncZoom();
       updateOfficial({url:view.webContents.getURL(),loading:false});
       verificationUntil=0;
       void inspectOfficial();
@@ -299,9 +374,17 @@ async function openOfficial(input?: string) {
     view.webContents.on('did-finish-load',loaded);
     view.webContents.on('did-navigate-in-page',loaded);
   }
+  const purpose=new URL(target).pathname==='/signIn.html'?'login':'browse';
   clearInterval(officialPoll);
-  officialPoll=setInterval(()=>{if(officialState.visible)void inspectOfficial();},1000);
-  updateOfficial({visible:true,url:target,loading:true,purpose:new URL(target).pathname==='/signIn.html'?'login':'browse',error:undefined});
+  officialPoll=undefined;
+  if (purpose==='login' || account.status!=='signed-in') {
+    officialPoll=setInterval(()=>{
+      if(officialState.visible && (officialState.purpose==='login' || account.status!=='signed-in') && mainWindow && !mainWindow.isDestroyed() && mainWindow.isVisible() && !mainWindow.isMinimized()){
+        void inspectOfficial();
+      }
+    },1000);
+  }
+  updateOfficial({visible:true,url:target,loading:true,purpose,error:undefined});
   // The renderer supplies the reading area's actual bounds before showing the
   // native view. The site's content can never overlap the application toolbar.
   const view=officialView;
@@ -405,6 +488,13 @@ async function fetchUserProfile(memberId:number,signal:AbortSignal):Promise<Prof
   try {
     const result=await onWebsite<ProfileFetchResult>(FORUM_ORIGIN+'/',createUserProfileScript(memberId,owner),{metadata:true,reuse:true,timeout:12500,signal});
     if(signal.aborted||version!==generation)return {ok:false,reason:'session-changed'};
+    if(!result.ok&&(result.reason==='verification'||result.reason==='signed-out')){
+      profileOriginWindow=null;profileOriginGeneration=-1;
+      if(result.reason==='verification'){
+        verificationUntil=Date.now()+60000;
+        const stale=profileWindow;profileWindow=null;if(stale&&!stale.isDestroyed())stale.destroy();
+      }
+    }
     return result;
   } catch(error) {
     if(signal.aborted||version!==generation)return {ok:false,reason:'session-changed'};
@@ -452,20 +542,25 @@ async function onProfileWebsite<T>(url:string,script:string,options:{timeout?:nu
     }catch(error){
       const message=error instanceof Error?error.message:'';
       if(!win.isDestroyed()){
-        if(/验证|跳转|初始化超时/.test(message)){if(profileWindow===win){profileWindow=null;if(profileOriginWindow===win)profileOriginWindow=null;}win.destroy();}
+        if(/验证|跳转|初始化超时|登录已失效|请先登录|未登录/.test(message)){if(profileWindow===win){profileWindow=null;if(profileOriginWindow===win)profileOriginWindow=null;}win.destroy();}
         else if(exclusive)win.webContents.stop();
       }
       if(version===generation&&!options.action&&/验证|跳转/.test(message))verificationUntil=Date.now()+60000;
+      if(version===generation&&/登录已失效|请先登录|未登录/.test(message)&&account.status==='signed-in'){
+        profileOriginWindow=null;profileOriginGeneration=-1;
+        setAccount({status:'signed-out'});
+      }
       throw error;
     }
   }finally{lock.release();}
 }
-function onWebsite<T>(url: string, script: string, options: {timeout?:number;action?:boolean;reuse?:boolean;metadata?:boolean;signal?:AbortSignal;authoritativeIdentity?:boolean}={}): Promise<T> {
+function onWebsite<T>(url: string, script: string, options: {timeout?:number;action?:boolean;reuse?:boolean;metadata?:boolean;signal?:AbortSignal;authoritativeIdentity?:boolean;staleCheck?:()=>boolean}={}): Promise<T> {
   if(options.metadata)return onProfileWebsite<T>(url,script,options);
   const version = generation;
   const task = websiteQueue.catch(() => {}).then(async () => {
-    if (clearingSession||version !== generation||options.signal?.aborted) throw new Error('会话已变更，请重新读取');
+    if (clearingSession||version !== generation||options.signal?.aborted||options.staleCheck?.()) throw new Error('会话已变更，请重新读取');
     if (Date.now() < verificationUntil) throw new Error('官网需要验证或当前不可用');
+    clearTimeout(readerIdleTimer);readerIdleTimer=undefined;
     const win = getReader(false);
     try {
       await bounded(readerSetup.get(win)!,19000,'读取页初始化超时');
@@ -473,12 +568,12 @@ function onWebsite<T>(url: string, script: string, options: {timeout?:number;act
       // with it can reuse the previous document instead of fetching new replies.
       const documentUrl=new URL(url);documentUrl.hash='';
       if(!options.reuse||win.webContents.getURL().split('#')[0]!==documentUrl.href)await loadReaderDocument(win,documentUrl.href,true);
-      if (version !== generation) throw new Error('会话已变更，请重新读取');
+      if (version !== generation||options.staleCheck?.()) throw new Error('会话已变更，请重新读取');
       const actual = new URL(win.webContents.getURL());
       if (!isOfficialUrl(actual.href) || actual.pathname !== new URL(url).pathname) throw new Error('页面跳转，请在官方窗口登录后重试');
       const observed = await inspectAccount(win.webContents,options.authoritativeIdentity,true);
       if (observed.status === 'verification') throw new Error('官网需要人工验证');
-      if(version!==generation||options.signal?.aborted)throw new Error('会话已变更，请重新读取');
+      if(version!==generation||options.signal?.aborted||options.staleCheck?.())throw new Error('会话已变更，请重新读取');
       const result = await bounded(evaluateReader<T>(win.webContents,script),options.timeout ?? 6000,options.action?'操作结果尚未确认，请先刷新核实，勿重复提交':'官网读取超时');
       if (version !== generation) throw new Error('会话已变更，请重新读取');
       if (!result) throw new Error('当前官网内容不可读取，请在官方窗口查看');
@@ -493,6 +588,8 @@ function onWebsite<T>(url: string, script: string, options: {timeout?:number;act
       // failures must allow the next refresh instead of locking all reads 60s.
       if(version === generation && !options.action && /验证|跳转/.test(message)) verificationUntil = Date.now() + 60000;
       throw error;
+    } finally {
+      scheduleReaderIdleCleanup();
     }
   });
   websiteQueue = task;
@@ -521,8 +618,58 @@ async function writeForum(input:ForumWriteRequest,fromAttendance=false):Promise<
   const version=generation;if(!markRead)actionPending=true;
   try{const result=await onWebsite<ForumWriteResult>(requestPage(request),createWriteScript(request,owner),{timeout:40000,action:true,metadata:apiOnly,reuse:apiOnly});if(version!==generation||account.status!=='signed-in'||account.id!==owner)throw new Error('账号已变化，操作结果需在官方页面核对');return result;}finally{if(!markRead)actionPending=false;}
 }
-function toggleBoss(){const state=extensions.getState();if(!state.enabled.includes('office')||!state.installed.includes('office'))throw new Error('请先安装并启用办公伪装');bossVisible=!bossVisible;mainWindow?.setTitle(bossVisible?state.officeTitle:'SeekDesk Windows');desktopWindow?.setTrayToolTip(bossVisible?state.officeTitle:'SeekDesk Windows');if(bossVisible)closeOfficial();mainWindow?.webContents.send('extensions:boss',bossVisible);}
-function configureBoss(enabled:boolean,state:ExtensionsState){if(bossShortcut)globalShortcut.unregister(bossShortcut);bossShortcut=undefined;if(enabled){const key='Control+Shift+'+state.officeKey;if(globalShortcut.register(key,()=>toggleBoss()))bossShortcut=key;}else if(bossVisible){bossVisible=false;mainWindow?.setTitle('SeekDesk Windows');desktopWindow?.setTrayToolTip('SeekDesk Windows');mainWindow?.webContents.send('extensions:boss',false);}}
+function toggleBoss(){const state=extensions.getState();if(!state.enabled.includes('office')||!state.installed.includes('office'))throw new Error('请先安装并启用办公伪装');bossVisible=!bossVisible;mainWindow?.setTitle(bossVisible?state.officeTitle:'SeekDesk Windows');desktopWindow?.setTrayToolTip(bossVisible?state.officeTitle:'SeekDesk Windows');if(bossVisible){closeOfficial();mainWindow?.flashFrame(false);}applyUnreadOverlay();mainWindow?.webContents.send('extensions:boss',bossVisible);}
+function configureBoss(enabled:boolean,state:ExtensionsState){if(bossShortcut)globalShortcut.unregister(bossShortcut);bossShortcut=undefined;if(enabled){const key='Control+Shift+'+state.officeKey;if(globalShortcut.register(key,()=>toggleBoss()))bossShortcut=key;}else if(bossVisible){bossVisible=false;mainWindow?.setTitle('SeekDesk Windows');desktopWindow?.setTrayToolTip('SeekDesk Windows');applyUnreadOverlay();mainWindow?.webContents.send('extensions:boss',false);}}
+function crc32(buffer:Buffer):number{
+  let crc=0xffffffff;
+  for(let i=0;i<buffer.length;i++){crc^=buffer[i];for(let bit=0;bit<8;bit++)crc=(crc>>>1)^(crc&1?0xedb88320:0);}
+  return (crc^0xffffffff)>>>0;
+}
+function pngChunk(type:string,data:Buffer):Buffer{
+  const header=Buffer.alloc(8);header.writeUInt32BE(data.length,0);header.write(type,4,4,'ascii');
+  const tail=Buffer.alloc(4);tail.writeUInt32BE(crc32(Buffer.concat([header.subarray(4),data])),0);
+  return Buffer.concat([header,data,tail]);
+}
+const BADGE_GLYPHS:Record<string,string[]>={
+  '0':['111','101','101','101','111'],'1':['010','110','010','010','111'],'2':['111','001','111','100','111'],
+  '3':['111','001','111','001','111'],'4':['101','101','111','001','001'],'5':['111','100','111','001','111'],
+  '6':['111','100','111','101','111'],'7':['111','001','001','010','010'],'8':['111','101','111','101','111'],
+  '9':['111','101','111','001','111'],'+':['000','010','111','010','000'],
+};
+function createUnreadOverlayIcon(count:number):Electron.NativeImage{
+  const label=count>9?'9+':String(count);
+  const cached=overlayIconCache.get(label);if(cached)return cached;
+  const size=16,raw=Buffer.alloc(size*(1+size*4));
+  const setPixel=(x:number,y:number,r:number,g:number,b:number,a:number)=>{
+    if(x<0||y<0||x>=size||y>=size)return;
+    const offset=y*(1+size*4)+1+x*4;
+    raw[offset]=r;raw[offset+1]=g;raw[offset+2]=b;raw[offset+3]=a;
+  };
+  for(let y=0;y<size;y++){
+    for(let x=0;x<size;x++){
+      const dx=x+0.5-size/2,dy=y+0.5-size/2,dist=Math.hypot(dx,dy);
+      if(dist<=6.5)setPixel(x,y,225,73,82,255);
+      else if(dist<=7.7)setPixel(x,y,255,255,255,Math.round(Math.max(0,Math.min(1,7.7-dist+0.5))*255));
+    }
+  }
+  const glyphs=label.split('').map(ch=>BADGE_GLYPHS[ch]).filter(Boolean);
+  const totalW=glyphs.length*3+Math.max(0,glyphs.length-1);
+  let startX=Math.floor((size-totalW)/2),startY=Math.floor((size-5)/2);
+  for(const glyph of glyphs){
+    for(let gy=0;gy<5;gy++)for(let gx=0;gx<3;gx++)if(glyph[gy][gx]==='1')setPixel(startX+gx,startY+gy,255,255,255,255);
+    startX+=4;
+  }
+  const ihdr=Buffer.alloc(13);ihdr.writeUInt32BE(size,0);ihdr.writeUInt32BE(size,4);ihdr[8]=8;ihdr[9]=6;
+  const png=Buffer.concat([Buffer.from([137,80,78,71,13,10,26,10]),pngChunk('IHDR',ihdr),pngChunk('IDAT',deflateSync(raw)),pngChunk('IEND',Buffer.alloc(0))]);
+  const icon=nativeImage.createFromBuffer(png);
+  overlayIconCache.set(label,icon);
+  return icon;
+}
+function applyUnreadOverlay(){
+  if(process.platform!=='win32'||!mainWindow||mainWindow.isDestroyed())return;
+  if(bossVisible||unreadBadgeCount<=0)mainWindow.setOverlayIcon(null,'');
+  else mainWindow.setOverlayIcon(createUnreadOverlayIcon(unreadBadgeCount),`${unreadBadgeCount} 条未读通知`);
+}
 function resolveBrandIconPath(brand:string):string{
   const safe=/^[a-z]+$/.test(brand)?brand:'blue';
   const candidates=[
@@ -594,6 +741,14 @@ function attachEmbeddedControls(contents:WebContents){
   });
 }
 const activeNotifications=new Set<Notification>();
+function trackNotification(notification:Notification){
+  while(activeNotifications.size>=16)activeNotifications.delete(activeNotifications.values().next().value!);
+  activeNotifications.add(notification);
+  const release=()=>{activeNotifications.delete(notification);};
+  notification.once('close',release);
+  notification.once('failed',release);
+  return release;
+}
 let pendingMatchHits:Post[]=[];
 let matchToastTimer:ReturnType<typeof setTimeout>|undefined;
 function queueMatchNotification(post:Post){
@@ -608,9 +763,7 @@ function queueMatchNotification(post:Post){
     const title=batch.length===1?'SeekDesk · 关键词提醒':`SeekDesk · 发现 ${batch.length} 条关键词匹配`;
     const body=batch.length===1?first.title:`${first.title} 等 ${batch.length} 篇新帖`;
     const notification=new Notification({title,body,icon:resolveBrandIconPath(features.appearance.brand),silent:false});
-    activeNotifications.add(notification);
-    const release=()=>{activeNotifications.delete(notification);};
-    notification.once('close',release);
+    const release=trackNotification(notification);
     notification.once('click',()=>{
       release();
       if(bossVisible)try{toggleBoss();}catch{}
@@ -655,14 +808,14 @@ async function rssPosts(): Promise<Post[]> {
 }
 async function listPosts(input: ListingRequest): Promise<ListingResult> {
   const url = listingUrl(input); // Validate even when the user prefers RSS.
-  const version = generation;
+  const version = generation, listToken = ++listQueueToken;
   let notice = '';
   if (store.settings.defaultSource === 'auto') {
     try {
-      const result = await onWebsite<{posts:Post[];nextPage:number|null}>(url,extractListingScript);
+      const result = await onWebsite<{posts:Post[];nextPage:number|null}>(url,extractListingScript,{staleCheck:()=>(input.page||1)===1&&listToken!==listQueueToken});
       return {posts:result.posts.map(post => ({...post,url:normalizePostUrl(post.url),summary:sanitizeContent(post.summary || '')})),nextPage:result.nextPage,source:'web',fetchedAt:new Date().toISOString()};
     } catch {
-      if (version !== generation) throw new Error('会话已变更，请重新读取');
+      if (version !== generation || ((input.page||1)===1&&listToken!==listQueueToken)) throw new Error('会话已变更，请重新读取');
       notice = '官网暂不可读取，已切换公开 RSS。可在官方窗口完成登录或验证后刷新。';
     }
   }
@@ -718,29 +871,38 @@ async function loadAvatar(input: unknown): Promise<string | null> {
   if(!Number.isSafeInteger(input) || (input as number)<=0 || (input as number)>1_000_000_000)throw new Error('用户编号无效');
   const id=input as number;
   const cached=avatarCache.get(id);
-  if(cached && Date.now()-cached.time<300000)return cached.data;
-  const controller=new AbortController();const timer=setTimeout(()=>controller.abort(),8000);
-  try {
-    const response=await forumSession.fetch(`${FORUM_ORIGIN}/avatar/${id}.png`,{credentials:'include',redirect:'error',signal:controller.signal});
-    const mime=response.headers.get('content-type')?.split(';')[0] || '';
-    if(!response.ok || !['image/png','image/jpeg','image/webp','image/gif'].includes(mime))return null;
-    if(Number(response.headers.get('content-length'))>1_000_000)return null;
-    const stream=response.body?.getReader();if(!stream)return null;
-    const chunks:Uint8Array[]=[];let size=0;
-    while(true) {const {done,value}=await stream.read();if(done)break;size+=value.byteLength;if(size>1_000_000){await stream.cancel();return null;}chunks.push(value);}
-    const data=`data:${mime};base64,${Buffer.concat(chunks).toString('base64')}`;
-    if(avatarCache.size>=150)avatarCache.delete(avatarCache.keys().next().value!);
-    avatarCache.set(id,{data,time:Date.now()});return data;
-  } catch {return null;} finally {clearTimeout(timer);}
+  if(cached && Date.now()-cached.time<300000){avatarCache.delete(id);avatarCache.set(id,cached);return cached.data;}
+  const failedAt=avatarFailed.get(id);
+  if(failedAt && Date.now()-failedAt<60000)return null;
+  const inflight=avatarPending.get(id);
+  if(inflight)return inflight;
+  const task=(async()=>{
+    const controller=new AbortController();const timer=setTimeout(()=>controller.abort(),8000);
+    try {
+      const response=await forumSession.fetch(`${FORUM_ORIGIN}/avatar/${id}.png`,{credentials:'include',redirect:'error',signal:controller.signal});
+      const mime=response.headers.get('content-type')?.split(';')[0] || '';
+      if(!response.ok || !['image/png','image/jpeg','image/webp','image/gif'].includes(mime)){avatarFailed.set(id,Date.now());return null;}
+      if(Number(response.headers.get('content-length'))>1_000_000){avatarFailed.set(id,Date.now());return null;}
+      const stream=response.body?.getReader();if(!stream){avatarFailed.set(id,Date.now());return null;}
+      const chunks:Uint8Array[]=[];let size=0;
+      while(true) {const {done,value}=await stream.read();if(done)break;size+=value.byteLength;if(size>1_000_000){await stream.cancel();avatarFailed.set(id,Date.now());return null;}chunks.push(value);}
+      const data=`data:${mime};base64,${Buffer.concat(chunks).toString('base64')}`;
+      avatarFailed.delete(id);
+      if(!avatarCache.has(id)&&avatarCache.size>=150)avatarCache.delete(avatarCache.keys().next().value!);
+      avatarCache.delete(id);avatarCache.set(id,{data,time:Date.now()});return data;
+    } catch {avatarFailed.set(id,Date.now());return null;} finally {clearTimeout(timer);}
+  })().finally(()=>{if(avatarPending.get(id)===task)avatarPending.delete(id);});
+  avatarPending.set(id,task);
+  return task;
 }
 async function prepareRendererSave(reason:'quit'|'update') {
   const contents=mainWindow&&!mainWindow.isDestroyed()?mainWindow.webContents:undefined;
-  if(reason==='quit'&&(!contents||contents.isDestroyed())){
+  if(reason==='quit'&&(!contents||contents.isDestroyed()||contents.isCrashed())){
     await Promise.all([store?.storageWarning?undefined:store?.save(),features?.storageWarning?undefined:features?.save(),desktopWindow?.flush()]);
     return;
   }
   try{
-    if(!contents||contents.isDestroyed()||contents.isLoadingMainFrame())throw new Error('客户端尚未就绪');
+    if(!contents||contents.isDestroyed()||contents.isCrashed()||contents.isLoadingMainFrame())throw new Error('客户端尚未就绪');
     if(updatePreparation)throw new Error('正在保存当前编辑内容，请稍后重试');
     closeOfficial();
     await new Promise<void>((resolve,reject)=>{
@@ -847,7 +1009,7 @@ function registerIPC() {
   handle('script:credentials',()=>userscriptHost.credentials());
   handle('script:credential-save',input=>userscriptHost.saveCredential(input));
   handle('script:state',()=>userscriptHost.getState());
-  handle('script:export',async()=>{const data=userscriptHost.exportPreferences(),selected=await dialog.showSaveDialog(mainWindow!,{title:'导出脚本偏好（不含凭据）',defaultPath:'SeekDesk-Pro-settings.json',filters:[{name:'JSON',extensions:['json']}]});if(selected.canceled||!selected.filePath)return {canceled:true};const temp=selected.filePath+'.seekdesk-'+randomUUID()+'.tmp';try{await fs.writeFile(temp,data,{encoding:'utf8',flag:'wx'});await fs.rename(temp,selected.filePath);}finally{await fs.unlink(temp).catch(()=>{});}return {canceled:false};});
+  handle('script:export',async()=>{const data=userscriptHost.exportPreferences(),selected=await dialog.showSaveDialog(mainWindow!,{title:'导出脚本偏好（不含凭据）',defaultPath:'SeekDesk-Pro-settings.json',filters:[{name:'JSON',extensions:['json']}]});if(selected.canceled||!selected.filePath)return {canceled:true};await atomicWriteFile(fs,selected.filePath,data,'utf8');return {canceled:false};});
   handle('script:settings',async()=>{
     if(!store.settings.nodeSeekPro)throw new Error('请先启用 NodeSeek Pro');
     if(!officialView || !officialState.visible || officialState.purpose==='calculator')await openOfficial(FORUM_ORIGIN+'/');
@@ -871,17 +1033,21 @@ function registerIPC() {
     clearingSession=true;identityEpoch++;
     generation++;
     resetProfileScope();
-    destroyOfficial(); readerWindow?.destroy();
+    destroyOfficial();
+    clearTimeout(readerIdleTimer);readerIdleTimer=undefined;
+    readerWindow?.destroy();
     readerWindow=null;
-    avatarCache.clear();
+    avatarCache.clear();avatarFailed.clear();
     verificationUntil=0;
-    setAccount({status:'signed-out'});
     try{
       await forumSession.clearStorageData();
       await forumSession.clearCache();
       await forumSession.closeAllConnections();
       try{await store.commitWorkspace({tabs:[],activeId:null});}catch{throw Error('会话已清除，但工作区无法保存；旧账号访问已失效');}
-    }finally{clearingSession=false;}
+    }finally{
+      clearingSession=false;
+      setAccount({status:'signed-out'});
+    }
   });
   handle('app:settings', async (value: unknown) => {
     const {settings:next,previous}=await store.commitSettings(value);
@@ -900,6 +1066,13 @@ function registerIPC() {
   });
   handle('app:workspace',(value:unknown)=>store.commitWorkspace(value));
   handle('app:window-maximized',()=>Boolean(mainWindow&&!mainWindow.isDestroyed()&&mainWindow.isMaximized()));
+  ipcMain.on('app:unread-badge',(event,count)=>{
+    try{
+      assertLocal(event);
+      unreadBadgeCount=typeof count==='number'&&Number.isFinite(count)&&count>0?Math.min(999,Math.floor(count)):0;
+      applyUnreadOverlay();
+    }catch{}
+  });
   ipcMain.on('app:inbox-notify',(event,input)=>{
     try{
       assertLocal(event);
@@ -915,9 +1088,7 @@ function registerIPC() {
       const category:'messages'|'mentions'|'replies'=messages?'messages':replies?'replies':'mentions';
       const parts=[messages?`${messages} 条新私信`:'',replies?`${replies} 条新回复`:'',mentions?`${mentions} 条 @提醒`:''].filter(Boolean);
       const notification=new Notification({title:messages?'SeekDesk · 收到新私信':'SeekDesk · 收到新通知',body:`收到 ${parts.join('、')}，点击立即查看`,icon:resolveBrandIconPath(features.appearance.brand),silent:false});
-      activeNotifications.add(notification);
-      const release=()=>{activeNotifications.delete(notification);};
-      notification.once('close',release);
+      const release=trackNotification(notification);
       notification.once('click',()=>{
         release();
         if(bossVisible)try{toggleBoss();}catch{}
@@ -954,7 +1125,26 @@ function createMain() {
   mainWindow.webContents.setWindowOpenHandler(() => ({action:'deny'}));
   mainWindow.webContents.on('will-navigate',(event,url) => {if(url !== rendererURL) event.preventDefault();});
   mainWindow.webContents.on('will-redirect',event => event.preventDefault());
-  mainWindow.webContents.on('did-start-loading',closeOfficial);
+  mainWindow.webContents.on('did-start-loading',()=>closeOfficial());
+  mainWindow.webContents.on('did-finish-load',()=>{
+    if(pendingJumpAction&&mainWindow&&!mainWindow.isDestroyed()){
+      const jump=pendingJumpAction;pendingJumpAction=undefined;
+      mainWindow.webContents.send('app:jump-action',jump);
+    }
+  });
+  mainWindow.webContents.on('render-process-gone',(_event,details)=>{
+    if(testing||details.reason==='clean-exit'||!mainWindow||mainWindow.isDestroyed())return;
+    const now=Date.now();
+    if(now-lastMainCrashAt>15000){
+      lastMainCrashAt=now;
+      void mainWindow.loadURL(rendererURL).catch(()=>{});
+    }else{
+      void dialog.showMessageBox(mainWindow,{type:'error',title:'SeekDesk 界面异常',message:'界面进程意外退出',detail:'点击“重新加载”尝试恢复，或关闭应用后重新打开。',buttons:['重新加载','退出'],defaultId:0,cancelId:1,noLink:true}).then(choice=>{
+        if(choice.response===0&&mainWindow&&!mainWindow.isDestroyed())void mainWindow.loadURL(rendererURL).catch(()=>{});
+        else desktopWindow?.allowQuit(),app.quit();
+      }).catch(()=>{});
+    }
+  });
   mainWindow.on('ready-to-show',() => {desktopWindow.restore();const window=mainWindow;if(!window)return;emitMaximized();if(!captureMode){window.show();return;}if(captureStarted)return;captureStarted=true;window.setFocusable(false);window.showInactive();void captureModeImage(window.webContents,captureMode).then(()=>app.exit(0),()=>{console.error('截图未能完成，请确认本地构建后重试');app.exit(1);});});
   mainWindow.on('close',event=>{if(!event.defaultPrevented){destroyOfficial();destroyCalculator();}});
   mainWindow.on('closed',() => {mainWindow=null;app.quit();});
@@ -963,11 +1153,23 @@ function createMain() {
 if(process.platform==='win32')app.setAppUserModelId('cc.seekdesk.windows');
 if (!testing && !app.requestSingleInstanceLock()) app.quit();
 else {
-  app.on('second-instance',() => desktopWindow?.show());
+  app.on('second-instance',(_event,argv) => {
+    desktopWindow?.show();
+    const jump=parseJumpArg(argv);
+    if(jump&&mainWindow&&!mainWindow.isDestroyed())mainWindow.webContents.send('app:jump-action',jump);
+  });
   app.whenReady().then(async () => {
     Menu.setApplicationMenu(null);
+    if(process.platform==='win32'&&!testing){
+      try{
+        app.setUserTasks([
+          {program:process.execPath,arguments:'--jump=compose',iconPath:process.execPath,iconIndex:0,title:'发表新帖',description:'打开 SeekDesk 发帖编辑器'},
+          {program:process.execPath,arguments:'--jump=notifications',iconPath:process.execPath,iconIndex:0,title:'通知与私信',description:'查看未读通知与私信对话'},
+          {program:process.execPath,arguments:'--jump=settings',iconPath:process.execPath,iconIndex:0,title:'打开设置',description:'调整外观、阅读与更新设置'},
+        ]);
+      }catch{}
+    }
     nativeTheme.on('updated',()=>{if(mainWindow&&!mainWindow.isDestroyed())mainWindow.setBackgroundColor(windowBackgroundColor());});
-    try{const built=await fs.stat(rendererFile);buildNumber=built.mtime.toISOString().replace(/[-:TZ.]/g,'').slice(0,14);}catch{}
     forumSession = session.fromPartition('persist:nodeseek');
     calculatorSession = session.fromPartition('persist:calculator');
     calculatorSession.setPermissionRequestHandler((contents,permission,callback)=>callback(contents===calculatorView?.webContents&&isCalculatorUrl(contents.getURL())&&permission==='clipboard-sanitized-write'));
@@ -980,29 +1182,44 @@ else {
       s.setPermissionCheckHandler(() => false);
       s.on('will-download',event => event.preventDefault());
     }
-    store = new Store(app.getPath('userData'));
-    await store.load();
-    applyNativeTheme();
-    features=new ParityStore(app.getPath('userData'));
     const imageSession=session.fromPartition('public-media');imageSession.setPermissionRequestHandler((_contents,_permission,callback)=>callback(false));imageSession.setPermissionCheckHandler(()=>false);imageSession.on('will-download',event=>event.preventDefault());
     const extensionsSession=session.fromPartition('public-extensions');extensionsSession.setPermissionRequestHandler((_contents,_permission,callback)=>callback(false));extensionsSession.setPermissionCheckHandler(()=>false);extensionsSession.on('will-download',event=>event.preventDefault());
+    store = new Store(app.getPath('userData'));
+    features=new ParityStore(app.getPath('userData'));
     media=new MediaService(app.getPath('userData'),()=>mainWindow,{fetchImage:anonymousImageFetch(imageSession),uploadFetch:(input,init)=>imageSession.fetch(String(input),init),isProxyActive:async url=>{const resolved=await imageSession.resolveProxy(url);return Boolean(resolved&&resolved.trim().toUpperCase()!=='DIRECT');}});
     readingLibrary=new ReadingLibraryStore(app.getPath('userData'));
-    await Promise.all([features.load(),features.loadReceipts(),media.load(),readingLibrary.load()]);
-    desktopWindow=await DesktopWindowController.load({directory:app.getPath('userData'),app,screen,dialog,createTray:icon=>new Tray(icon),createMenu:template=>Menu.buildFromTemplate(template),trayIcon:resolveBrandIconPath(features.appearance.brand),onFinalQuit:()=>prepareRendererSave('quit')});
-    const installed=app.isPackaged&&process.platform==='win32'&&!process.env.PORTABLE_EXECUTABLE_DIR&&await fs.stat(path.join(path.dirname(process.execPath),'Uninstall SeekDesk Windows.exe')).then(value=>value.isFile()).catch(()=>false);
+    userscriptHost=new UserscriptHost({storageDirectory:path.join(app.getPath('userData'),'userscripts'),storageProtection:safeStorage,fetchRemote:(input,init)=>extensionsSession.fetch(String(input),init),onManageCredentials:()=>{closeOfficial();if(mainWindow&&!mainWindow.isDestroyed())mainWindow.webContents.send('script:credentials-open');},onState:state=>{if(mainWindow&&!mainWindow.isDestroyed())mainWindow.webContents.send('script:state-change',state);},getOfficialContents:()=>officialState.purpose==='calculator'?null:officialView?.webContents ?? null,isEnabled:()=>store.settings.nodeSeekPro&&officialState.purpose!=='calculator',onOpen:async(url:string)=>{if(isOfficialUrl(url))await openOfficial(url);else await shell.openExternal(safeHttp(url));}});
+    const [builtStat,,,,,loadedDesktop,installed]=await Promise.all([
+      fs.stat(rendererFile).catch(()=>null),
+      store.load(),
+      features.load().then(()=>features.loadReceipts()),
+      media.load(),
+      readingLibrary.load(),
+      DesktopWindowController.load({directory:app.getPath('userData'),app,screen,dialog,createTray:icon=>new Tray(icon),createMenu:template=>Menu.buildFromTemplate(template),trayIcon:resolveBrandIconPath('blue'),onFinalQuit:()=>prepareRendererSave('quit')}),
+      app.isPackaged&&process.platform==='win32'&&!process.env.PORTABLE_EXECUTABLE_DIR?fs.stat(path.join(path.dirname(process.execPath),'Uninstall SeekDesk Windows.exe')).then(value=>value.isFile()).catch(()=>false):Promise.resolve(false),
+      userscriptHost.load(),
+    ]);
+    if(builtStat)buildNumber=builtStat.mtime.toISOString().replace(/[-:TZ.]/g,'').slice(0,14);
+    desktopWindow=loadedDesktop;
+    desktopWindow.setTrayIcon(resolveBrandIconPath(features.appearance.brand));
+    applyNativeTheme();
     updater=new UpdaterService({currentVersion:app.getVersion(),isPackaged:app.isPackaged,isInstalled:installed,userDataDirectory:app.getPath('userData'),automaticChecks:desktopWindow.getPreferences().automaticUpdates!==false,fetchRelease:(url,signal)=>extensionsSession.fetch(url,{signal,redirect:'error',credentials:'omit',headers:{Accept:'application/vnd.github+json','X-GitHub-Api-Version':'2022-11-28','User-Agent':'SeekDesk-Windows-Updater'}}),beforeInstall:()=>prepareRendererSave('update'),onChange:state=>{if(mainWindow&&!mainWindow.isDestroyed()){mainWindow.webContents.send('app:update-change',state);if(state.status==='downloading')mainWindow.setProgressBar(Math.max(0.01,Math.min(1,(state.progress?.percent??0)/100)));else if(state.status==='installing')mainWindow.setProgressBar(2);else mainWindow.setProgressBar(-1);}}});
     extensions=new ExtensionsService(features.extensions,{
       getAccount:()=>account,
       fetchPublic:(input,init)=>extensionsSession.fetch(String(input),{...init,credentials:'omit',redirect:'error'}),
       readAttendance:async()=>{const result=await queryForum({kind:'attendance-status'});return result.attendance||{kind:'failed'};},
       performAttendance:async(mode)=>{const result=await writeForum({kind:'attendance',mode},true);return result.attendance||{kind:'failed',message:result.message};},
-      onChange:(state,persisted)=>{features.extensions=state;if(!persisted)void features.save().catch(error=>console.error('保存扩展设置失败',error));if(mainWindow&&!mainWindow.isDestroyed())mainWindow.webContents.send('extensions:change',state);},
+      onChange:(state,persisted)=>{if(!persisted)void features.commitExtensions(state).catch(error=>console.error('保存扩展设置失败',error));else features.extensions=state;if(mainWindow&&!mainWindow.isDestroyed())mainWindow.webContents.send('extensions:change',state);},
       onBossKey:configureBoss,
       onMatch:hit=>queueMatchNotification(hit.post)
     });
-    userscriptHost=new UserscriptHost({storageDirectory:path.join(app.getPath('userData'),'userscripts'),storageProtection:safeStorage,fetchRemote:(input,init)=>extensionsSession.fetch(String(input),init),onManageCredentials:()=>{closeOfficial();if(mainWindow&&!mainWindow.isDestroyed())mainWindow.webContents.send('script:credentials-open');},onState:state=>{if(mainWindow&&!mainWindow.isDestroyed())mainWindow.webContents.send('script:state-change',state);},getOfficialContents:()=>officialState.purpose==='calculator'?null:officialView?.webContents ?? null,isEnabled:()=>store.settings.nodeSeekPro&&officialState.purpose!=='calculator',onOpen:async(url:string)=>{if(isOfficialUrl(url))await openOfficial(url);else await shell.openExternal(safeHttp(url));}});
-    await userscriptHost.load();
+    const onWake=()=>{
+      verificationUntil=0;
+      extensions?.resumeFromSleep();
+      if(mainWindow&&!mainWindow.isDestroyed())mainWindow.webContents.send('app:power-resume');
+    };
+    powerMonitor.on('resume',onWake);
+    powerMonitor.on('unlock-screen',onWake);
     userscriptHost.registerIPC(ipcMain);
     registerIPC();
     createMain();
@@ -1013,9 +1230,10 @@ else {
 // Its native quit event must not start a second ordinary-exit preparation.
 autoUpdater.on('before-quit-for-update',()=>{
   desktopWindow?.allowQuit();
+  clearTimeout(officialIdleTimer);clearTimeout(calculatorIdleTimer);clearTimeout(readerIdleTimer);
   if(mainWindow&&!mainWindow.isDestroyed()){destroyOfficial();destroyCalculator();}
   if(readerWindow&&!readerWindow.isDestroyed())readerWindow.destroy();
   if(profileWindow&&!profileWindow.isDestroyed())profileWindow.destroy();
 });
 app.on('window-all-closed',() => app.quit());
-app.on('will-quit',()=>{memberProfiles.dispose();if(readerWindow&&!readerWindow.isDestroyed())readerWindow.destroy();if(profileWindow&&!profileWindow.isDestroyed())profileWindow.destroy();extensions?.dispose();updater?.dispose();desktopWindow?.dispose();globalShortcut.unregisterAll();});
+app.on('will-quit',()=>{clearTimeout(officialIdleTimer);clearTimeout(calculatorIdleTimer);clearTimeout(readerIdleTimer);memberProfiles.dispose();if(readerWindow&&!readerWindow.isDestroyed())readerWindow.destroy();if(profileWindow&&!profileWindow.isDestroyed())profileWindow.destroy();extensions?.dispose();updater?.dispose();desktopWindow?.dispose();globalShortcut.unregisterAll();});
